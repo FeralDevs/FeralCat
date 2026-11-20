@@ -2,9 +2,12 @@
  * @file  app_store.cpp
  * @brief App Store system module — see app_store.h.
  *
- * Flow: connect saved WiFi → GET catalog.json → parse → browse list → on
- * select, download app.elf/.sig/manifest.ini to /apps/<id>/*.part → verify the
- * Ed25519 signature on-device → move into place → rescan the launcher catalog.
+ * Flow: connect saved WiFi → GET catalog.json + catalog.json.sig → verify the
+ * catalog with the release key → reject a catalog older than the newest one
+ * seen (seq) → parse + validate → browse list → on select, download app.elf,
+ * app.elf.sig and manifest.ini into a staging dir, checking each file's size
+ * and SHA-256 against the signed catalog → verify the ELF signature → swap the
+ * staging dir into /apps/<id> → rescan the launcher catalog.
  * Modeled on firmware_update (blocking LovyanGFX takeover, direct button reads).
  */
 #include "app_store.h"
@@ -13,17 +16,27 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <esp_heap_caps.h>
+#include <mbedtls/sha256.h>
 #include "../bsp/devices.h"
 #include "../bsp/config.h"
 #include "../app/app_common/mk_tui.h"
 #include "persist.h"
 #include "app_sign.h"
+#include "app_store_catalog.h"
 #include "native_apps.h"
 
 /* Curated catalog hosted on the FeralCat Installer Pages site (same origin as
  * the app files it references). */
-static const char* AS_CATALOG = "https://feraldevs.github.io/FeralCat-Installer/apps/catalog.json";
-static const char* AS_BASE    = "https://feraldevs.github.io/FeralCat-Installer/";
+static const char* AS_CATALOG     = "https://feraldevs.github.io/FeralCat-Installer/apps/catalog.json";
+static const char* AS_CATALOG_SIG = "https://feraldevs.github.io/FeralCat-Installer/apps/catalog.json.sig";
+static const char* AS_BASE        = "https://feraldevs.github.io/FeralCat-Installer/";
+
+/* Install staging, outside /apps so neither launcher scan ever sees it:
+ *   /.appstore/new/<id>  downloads being verified
+ *   /.appstore/old/<id>  previous install while the new one is swapped in */
+static const char* AS_STAGE_ROOT = "/.appstore";
+static const char* AS_NEW_ROOT   = "/.appstore/new";
+static const char* AS_OLD_ROOT   = "/.appstore/old";
 
 static DEVICES*      s_dev     = nullptr;
 static volatile bool s_pending = false;
@@ -31,15 +44,6 @@ static volatile bool s_pending = false;
 extern "C" void app_store_request(void)      { s_pending = true; }
 extern "C" int  app_store_take_pending(void) { int p = s_pending; s_pending = false; return p; }
 
-/* ── Catalog model ──────────────────────────────────────────────────────── */
-#define AS_MAX_APPS 16
-enum { AS_NEW = 0, AS_INSTALLED, AS_UPDATE };
-struct StoreApp {
-    char id[32], name[48], author[40], version[16], icon[24];
-    char elf[128], sig[128], manifest[128];   /* relative paths from the catalog */
-    uint32_t size;
-    int  state;
-};
 static StoreApp s_apps[AS_MAX_APPS];
 static int      s_napps = 0;
 
@@ -118,123 +122,166 @@ static bool as_wifi_connect()
     }
 }
 
-/* ── HTTP: GET into a RAM buffer (catalog). Returns bytes read, or <0. ──── */
-static int as_http_get(const char* url, uint8_t* buf, size_t maxlen)
-{
-    WiFiClientSecure client; client.setInsecure();
-    HTTPClient http; http.setConnectTimeout(8000); http.setTimeout(12000);
-    if (!http.begin(client, url)) return -1;
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    if (http.GET() != HTTP_CODE_OK) { http.end(); return -2; }
-    int total = http.getSize();
-    WiFiClient* stream = http.getStreamPtr();
-    size_t done = 0; uint32_t idle = millis();
-    while (http.connected() && (total < 0 || done < (size_t)total) && done < maxlen) {
-        size_t avail = stream->available();
-        if (avail) {
-            size_t want = maxlen - done; if (avail < want) want = avail;
-            int n = stream->readBytes(buf + done, want);
-            if (n <= 0) break;
-            done += n; idle = millis();
-        } else { if (millis() - idle > 12000) break; delay(10); }
-    }
-    http.end();
-    return (int)done;
-}
+/* ── HTTP GET into a sink ───────────────────────────────────────────────────
+ * TLS is not what makes the store trustworthy: the catalog is Ed25519-signed
+ * and pins the size and SHA-256 of every file it lists, so a MITM can at worst
+ * withhold content (which pinning a CA would not prevent either). setInsecure
+ * therefore stays — pinning GitHub's rotating CA would only risk breaking the
+ * store on a certificate change.
+ *
+ * The request is HTTP/1.0, so the server cannot answer with chunked transfer
+ * encoding; a response that is chunked or content-encoded anyway is refused
+ * rather than misread. The body may not exceed `max` bytes. */
+enum AsFetch { AS_F_OK = 0, AS_F_NET, AS_F_HTTP, AS_F_TOO_LARGE, AS_F_ENCODING, AS_F_IO };
 
-/* ── HTTP: GET streamed to an SD file. ──────────────────────────────────── */
-static bool as_http_get_to_file(const char* url, const char* path)
+struct AsSink { virtual bool put(const uint8_t* d, size_t n) = 0; };
+
+struct AsRamSink : AsSink {
+    uint8_t* buf; size_t cap; size_t len = 0;
+    AsRamSink(uint8_t* b, size_t c) : buf(b), cap(c) {}
+    bool put(const uint8_t* d, size_t n) override {
+        if (n > cap - len) return false;
+        memcpy(buf + len, d, n); len += n; return true;
+    }
+};
+
+struct AsFileSink : AsSink {
+    File& f; mbedtls_sha256_context sha; size_t len = 0;
+    explicit AsFileSink(File& file) : f(file) { mbedtls_sha256_init(&sha); mbedtls_sha256_starts_ret(&sha, 0); }
+    ~AsFileSink() { mbedtls_sha256_free(&sha); }
+    bool put(const uint8_t* d, size_t n) override {
+        if (f.write(d, n) != n) return false;
+        mbedtls_sha256_update_ret(&sha, d, n); len += n; return true;
+    }
+    void digest(uint8_t out[32]) { mbedtls_sha256_finish_ret(&sha, out); }
+};
+
+static AsFetch as_fetch(const char* url, AsSink& sink, size_t max)
 {
     WiFiClientSecure client; client.setInsecure();
     HTTPClient http; http.setConnectTimeout(8000); http.setTimeout(12000);
-    if (!http.begin(client, url)) return false;
+    http.useHTTP10(true);
+    if (!http.begin(client, url)) return AS_F_NET;
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    if (http.GET() != HTTP_CODE_OK) { http.end(); return false; }
-    int total = http.getSize();
-    File f = SD_MMC.open(path, FILE_WRITE);
-    if (!f) { http.end(); return false; }
+    static const char* hdrs[] = { "Transfer-Encoding", "Content-Encoding" };
+    http.collectHeaders(hdrs, 2);
+    int code = http.GET();
+    if (code != HTTP_CODE_OK) { http.end(); return code < 0 ? AS_F_NET : AS_F_HTTP; }
+    String te = http.header("Transfer-Encoding"), ce = http.header("Content-Encoding");
+    if (te.length() || (ce.length() && !ce.equalsIgnoreCase("identity"))) { http.end(); return AS_F_ENCODING; }
+    int total = http.getSize();                   /* -1: no Content-Length, read to close */
+    if (total > 0 && (size_t)total > max) { http.end(); return AS_F_TOO_LARGE; }
+
     WiFiClient* stream = http.getStreamPtr();
     static uint8_t buf[2048];
-    size_t done = 0; uint32_t idle = millis(); bool ok = true;
+    size_t done = 0; uint32_t idle = millis(); AsFetch rc = AS_F_OK;
     while (http.connected() && (total < 0 || done < (size_t)total)) {
         size_t avail = stream->available();
         if (avail) {
-            int n = stream->readBytes(buf, avail > sizeof(buf) ? sizeof(buf) : avail);
+            size_t want = avail < sizeof(buf) ? avail : sizeof(buf);
+            if (total > 0 && want > (size_t)total - done) want = (size_t)total - done;
+            int n = stream->readBytes(buf, want);
             if (n <= 0) break;
-            if ((int)f.write(buf, n) != n) { ok = false; break; }
+            if ((size_t)n > max - done) { rc = AS_F_TOO_LARGE; break; }
+            if (!sink.put(buf, n))      { rc = AS_F_IO; break; }
             done += n; idle = millis();
-        } else { if (millis() - idle > 15000) { ok = false; break; } delay(10); }
+        } else { if (millis() - idle > 15000) { rc = AS_F_NET; break; } delay(10); }
     }
-    f.close(); http.end();
-    if (!ok || (total > 0 && done < (size_t)total)) { SD_MMC.remove(path); return false; }
-    return true;
+    http.end();
+    if (rc == AS_F_OK && total > 0 && done != (size_t)total) rc = AS_F_NET;   /* cut short */
+    return rc;
 }
 
-/* ── Minimal catalog JSON parsing (our fixed, trusted shape). ───────────── */
-static bool json_field(const char* o, const char* end, const char* key, char* out, size_t n)
+static const char* as_fetch_reason(AsFetch r)
 {
-    out[0] = 0;
-    const char* k = strstr(o, key);
-    if (!k || k >= end) return false;
-    const char* p = k + strlen(key);
-    while (p < end && *p != ':') ++p;        /* skip to ':' */
-    while (p < end && (*p == ':' || *p == ' ' || *p == '\t')) ++p;
-    if (p >= end || *p != '"') return false; /* expect a string value */
-    ++p;
-    size_t i = 0;
-    while (p < end && *p != '"' && i + 1 < n) {
-        if (*p == '\\' && p + 1 < end) ++p;   /* keep escaped char literally */
-        out[i++] = *p++;
+    switch (r) {
+    case AS_F_HTTP:      return "server error";
+    case AS_F_TOO_LARGE: return "file too large";
+    case AS_F_ENCODING:  return "unsupported response";
+    case AS_F_IO:        return "SD write error";
+    default:             return "network error";
     }
-    out[i] = 0;
-    return true;
-}
-static long json_int(const char* o, const char* end, const char* key)
-{
-    const char* k = strstr(o, key);
-    if (!k || k >= end) return -1;
-    const char* p = k + strlen(key);
-    while (p < end && (*p < '0' || *p > '9')) ++p;
-    return (p < end) ? atol(p) : -1;
 }
 
-static int as_parse_catalog(const char* json, int len)
-{
-    int count = 0;
-    const char* end = json + len;
-    const char* p = strstr(json, "\"apps\"");
-    if (!p) return 0;
-    p = strchr(p, '[');
-    if (!p) return 0;
-    ++p;
-    while (p < end && count < AS_MAX_APPS) {
-        /* find next object '{' */
-        while (p < end && *p != '{' && *p != ']') ++p;
-        if (p >= end || *p == ']') break;
-        const char* obj = p;
-        int depth = 0; const char* q = p;
-        for (; q < end; ++q) { if (*q == '{') ++depth; else if (*q == '}') { if (--depth == 0) { ++q; break; } } }
-        const char* oend = q;   /* one past the object's closing '}' */
+/* ── SD helpers ─────────────────────────────────────────────────────────── */
+static void as_mkdir(const char* path) { if (!SD_MMC.exists(path)) SD_MMC.mkdir(path); }
 
-        StoreApp& a = s_apps[count];
-        memset(&a, 0, sizeof(a));
-        json_field(obj, oend, "\"id\"",       a.id,       sizeof(a.id));
-        json_field(obj, oend, "\"name\"",     a.name,     sizeof(a.name));
-        json_field(obj, oend, "\"author\"",   a.author,   sizeof(a.author));
-        json_field(obj, oend, "\"version\"",  a.version,  sizeof(a.version));
-        json_field(obj, oend, "\"icon\"",     a.icon,     sizeof(a.icon));
-        json_field(obj, oend, "\"elf\"",      a.elf,      sizeof(a.elf));
-        json_field(obj, oend, "\"sig\"",      a.sig,      sizeof(a.sig));
-        json_field(obj, oend, "\"manifest\"", a.manifest, sizeof(a.manifest));
-        long sz = json_int(obj, oend, "\"size\"");
-        a.size = sz > 0 ? (uint32_t)sz : 0;
-        a.state = AS_NEW;
-        if (a.id[0] && a.elf[0] && a.sig[0] && a.manifest[0]) ++count;
-        p = oend;
+/* First entry of a directory (full path into out), or false when empty. Used
+ * instead of iterating, because the callers delete/move what they find. */
+static bool as_first_entry(const char* dir, char* out, size_t n, bool* is_dir)
+{
+    File d = SD_MMC.open(dir);
+    if (!d || !d.isDirectory()) { if (d) d.close(); return false; }
+    File e = d.openNextFile();
+    bool found = e;
+    if (found) {
+        const char* p = e.path();
+        if (p && p[0] == '/') snprintf(out, n, "%s", p);
+        else                  snprintf(out, n, "%s/%s", dir, e.name());
+        *is_dir = e.isDirectory();
+        e.close();
     }
-    return count;
+    d.close();
+    return found;
 }
 
+static const char* as_basename(const char* p) { const char* s = strrchr(p, '/'); return s ? s + 1 : p; }
+
+static bool as_rm_tree(const char* path, int depth = 0)
+{
+    if (!SD_MMC.exists(path)) return true;
+    File f = SD_MMC.open(path);
+    bool dir = f && f.isDirectory();
+    if (f) f.close();
+    if (!dir) return SD_MMC.remove(path);
+    if (depth > 6) return false;
+    char child[128]; bool cdir;
+    while (as_first_entry(path, child, sizeof(child), &cdir))
+        if (!as_rm_tree(child, depth + 1)) return false;
+    return SD_MMC.rmdir(path);
+}
+
+/* After a swap: move files the app keeps in its own dir (anything the store
+ * does not manage) from the previous install into the new one, then drop the
+ * previous install. Safe to repeat after an interruption. */
+static bool as_carry_over(const char* id)
+{
+    char old_dir[64], entry[128], dst[128]; bool is_dir;
+    snprintf(old_dir, sizeof(old_dir), "%s/%s", AS_OLD_ROOT, id);
+    static const char* managed[] = { "app.elf", "app.elf.sig", "manifest.ini" };
+    for (const char* m : managed) {
+        snprintf(entry, sizeof(entry), "%s/%s", old_dir, m);
+        if (SD_MMC.exists(entry) && !SD_MMC.remove(entry)) return false;
+    }
+    while (as_first_entry(old_dir, entry, sizeof(entry), &is_dir)) {
+        snprintf(dst, sizeof(dst), "/apps/%s/%s", id, as_basename(entry));
+        bool ok = SD_MMC.exists(dst) ? as_rm_tree(entry) : SD_MMC.rename(entry, dst);
+        if (!ok) return false;
+    }
+    return SD_MMC.rmdir(old_dir);
+}
+
+/* Finish or roll back an install that was interrupted (power loss, crash).
+ * /.appstore/old/<id> exists only between "move the old app away" and "drop
+ * it": if /apps/<id> is missing the new app never landed, so put the old one
+ * back; otherwise the swap completed and only the clean-up is left. */
+void app_store_recover(void)
+{
+    if (!SD_MMC.exists(AS_STAGE_ROOT)) return;
+    as_rm_tree(AS_NEW_ROOT);
+    char entry[128], live[96]; bool is_dir;
+    while (as_first_entry(AS_OLD_ROOT, entry, sizeof(entry), &is_dir)) {
+        const char* id = as_basename(entry);
+        snprintf(live, sizeof(live), "/apps/%s", id);
+        bool ok;
+        if (!is_dir)                    ok = SD_MMC.remove(entry);
+        else if (!SD_MMC.exists(live)) { as_mkdir("/apps"); ok = SD_MMC.rename(entry, live); }
+        else                            ok = as_carry_over(id);
+        if (!ok) { log_e("app_store: recovery stuck on %s", entry); break; }
+    }
+}
+
+/* ── Catalog ────────────────────────────────────────────────────────────── */
 /* Read an installed app's version= line (empty if not installed). */
 static void installed_version(const char* id, char* out, size_t n)
 {
@@ -260,69 +307,174 @@ static void as_mark_states()
 {
     char ver[16];
     for (int i = 0; i < s_napps; ++i) {
-        installed_version(s_apps[i].id, ver, sizeof(ver));
-        if (!ver[0])                               s_apps[i].state = AS_NEW;
-        else if (!strcmp(ver, s_apps[i].version))  s_apps[i].state = AS_INSTALLED;
-        else                                       s_apps[i].state = AS_UPDATE;
+        StoreApp& a = s_apps[i];
+        bool ok;
+        a.fw_ok = as_version_cmp(MEOWGOTCHI_FW_VERSION, a.min_fw, &ok) >= 0 && ok;
+        installed_version(a.id, ver, sizeof(ver));
+        if (!ver[0]) { a.state = AS_NEW; continue; }
+        int c = as_version_cmp(ver, a.version, &ok);
+        a.state = !ok ? (strcmp(ver, a.version) ? AS_UPDATE : AS_INSTALLED)
+                : c < 0 ? AS_UPDATE : c > 0 ? AS_NEWER : AS_INSTALLED;
     }
 }
 
-/* ── Install: download → verify signature → place. ──────────────────────── */
-static bool as_install(const StoreApp& a)
+/* Fetch, authenticate and parse the catalog into s_apps. */
+static bool as_load_catalog()
 {
-    char dir[48], url[256];
-    char elf_p[80], sig_p[80], man_p[80], elf_f[64], sig_f[64], man_f[64];
-    snprintf(dir, sizeof(dir), "/apps/%s", a.id);
-    if (!SD_MMC.exists("/apps")) SD_MMC.mkdir("/apps");
-    if (!SD_MMC.exists(dir))     SD_MMC.mkdir(dir);
-    snprintf(elf_f, sizeof(elf_f), "%s/app.elf",     dir);
-    snprintf(sig_f, sizeof(sig_f), "%s/app.elf.sig", dir);
-    snprintf(man_f, sizeof(man_f), "%s/manifest.ini", dir);
-    snprintf(elf_p, sizeof(elf_p), "%s.part", elf_f);
-    snprintf(sig_p, sizeof(sig_p), "%s.part", sig_f);
-    snprintf(man_p, sizeof(man_p), "%s.part", man_f);
+    as_status("Fetching catalog...", MK_PAL::ACCENT);
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(AS_CATALOG_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { as_modal("Out of memory", "", MK_PAL::ERR); return false; }
+    AsRamSink cat(buf, AS_CATALOG_MAX_BYTES);
+    uint8_t sig[AS_SIG_BYTES];
+    AsRamSink sigsink(sig, sizeof(sig));
+    AsFetch r = as_fetch(AS_CATALOG, cat, AS_CATALOG_MAX_BYTES);
+    if (r == AS_F_OK) r = as_fetch(AS_CATALOG_SIG, sigsink, sizeof(sig));
+    if (r != AS_F_OK) {
+        heap_caps_free(buf);
+        if (r == AS_F_TOO_LARGE) as_modal("Catalog too large", "Update firmware to use the store", MK_PAL::ERR);
+        else                     as_modal("Catalog fetch failed", as_fetch_reason(r), MK_PAL::ERR);
+        return false;
+    }
 
-    as_status("Downloading app.elf...", MK_PAL::ACCENT);
-    snprintf(url, sizeof(url), "%s%s", AS_BASE, a.elf);
-    if (!as_http_get_to_file(url, elf_p)) { as_modal("Download failed", "app.elf", MK_PAL::ERR); return false; }
-    snprintf(url, sizeof(url), "%s%s", AS_BASE, a.sig);
-    if (!as_http_get_to_file(url, sig_p)) { SD_MMC.remove(elf_p); as_modal("Download failed", "signature", MK_PAL::ERR); return false; }
+    as_status("Verifying catalog...", MK_PAL::ACCENT);
+    if (cat.len == 0 || sigsink.len != sizeof(sig) || !meow_app_verify(buf, cat.len, sig, sizeof(sig))) {
+        heap_caps_free(buf);
+        as_modal("Catalog not trusted", "Bad signature - try again later", MK_PAL::ERR);
+        return false;
+    }
 
-    /* Verify the detached Ed25519 signature on-device before keeping anything. */
-    as_status("Verifying signature...", MK_PAL::ACCENT);
-    File ef = SD_MMC.open(elf_p, FILE_READ);
-    File sf = SD_MMC.open(sig_p, FILE_READ);
-    bool verified = false;
-    if (ef && sf && sf.size() == 64) {
+    AsCatalogInfo info;
+    AsCatalogError e = as_catalog_parse((const char*)buf, cat.len, s_apps, AS_MAX_APPS, &s_napps, &info);
+    heap_caps_free(buf);
+    if (e == AS_CAT_SCHEMA) { as_modal("Catalog format unsupported", "Update firmware to use the store", MK_PAL::ERR); return false; }
+    if (e != AS_CAT_OK)     { as_modal("Catalog unreadable", "", MK_PAL::ERR); return false; }
+
+    /* Rollback guard: a stale (but validly signed) catalog could offer old,
+     * since-fixed app versions. Only ever move forward. */
+    uint32_t seen = persist_get_u32(PKEY_STORE_SEQ, 0);
+    if (info.seq < seen) { s_napps = 0; as_modal("Catalog is outdated", "Older than one seen before", MK_PAL::ERR); return false; }
+    if (info.seq > seen) persist_set_u32(PKEY_STORE_SEQ, info.seq);
+
+    if (info.overflow || info.invalid) {
+        char l1[40], l2[48];
+        snprintf(l1, sizeof(l1), "Showing %d of %d apps", s_napps, info.entries);
+        if (info.invalid) snprintf(l2, sizeof(l2), "%d invalid entr%s skipped", info.invalid, info.invalid == 1 ? "y" : "ies");
+        else              snprintf(l2, sizeof(l2), "Store lists max %d apps", AS_MAX_APPS);
+        as_modal(l1, l2, MK_PAL::WARN);
+    }
+    if (s_napps == 0) { as_modal("No apps in catalog", "", MK_PAL::WARN); return false; }
+    as_mark_states();
+    return true;
+}
+
+/* ── Install: stage → check size/SHA-256 → verify signature → swap. ─────── */
+static bool as_download(const char* rel, const char* path, uint32_t size,
+                        const uint8_t* sha256, const char* what)
+{
+    char url[192], l2[64];
+    snprintf(url, sizeof(url), "%s%s", AS_BASE, rel);
+    File f = SD_MMC.open(path, FILE_WRITE);
+    if (!f) { as_modal("Install failed", "SD write error", MK_PAL::ERR); return false; }
+    AsFileSink sink(f);
+    AsFetch r = as_fetch(url, sink, size);
+    f.close();
+    if (r != AS_F_OK) {
+        snprintf(l2, sizeof(l2), "%s: %s", what, as_fetch_reason(r));
+        as_modal("Download failed", l2, MK_PAL::ERR);
+        return false;
+    }
+    uint8_t got[32];
+    sink.digest(got);
+    if (sink.len != size || (sha256 && memcmp(got, sha256, 32))) {
+        snprintf(l2, sizeof(l2), "%s does not match catalog", what);
+        as_modal("Download corrupted", l2, MK_PAL::ERR);
+        return false;
+    }
+    return true;
+}
+
+enum AsVerify { AS_V_OK = 0, AS_V_BAD_SIG, AS_V_NO_MEM, AS_V_IO };
+
+static AsVerify as_verify_elf(const char* elf_path, const char* sig_path)
+{
+    File ef = SD_MMC.open(elf_path, FILE_READ);
+    File sf = SD_MMC.open(sig_path, FILE_READ);
+    AsVerify v = AS_V_IO;
+    if (ef && sf && sf.size() == AS_SIG_BYTES) {
         size_t elen = ef.size();
-        uint8_t* ebuf = (uint8_t*)heap_caps_malloc(elen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        uint8_t  sig[64];
-        if (ebuf && ef.read(ebuf, elen) == (int)elen && sf.read(sig, 64) == 64)
-            verified = meow_app_verify(ebuf, elen, sig, sizeof(sig));
+        uint8_t* ebuf = (uint8_t*)heap_caps_malloc(elen ? elen : 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        uint8_t  sig[AS_SIG_BYTES];
+        if (!ebuf)                                                                 v = AS_V_NO_MEM;
+        else if (ef.read(ebuf, elen) != elen || sf.read(sig, sizeof(sig)) != sizeof(sig)) v = AS_V_IO;
+        else v = meow_app_verify(ebuf, elen, sig, sizeof(sig)) ? AS_V_OK : AS_V_BAD_SIG;
         if (ebuf) heap_caps_free(ebuf);
     }
     if (ef) ef.close();
     if (sf) sf.close();
+    return v;
+}
 
-    if (!verified) {
-        SD_MMC.remove(elf_p); SD_MMC.remove(sig_p);
-        as_modal("Signature invalid", "App rejected (not trusted)", MK_PAL::ERR);
+static bool as_install(const StoreApp& a)
+{
+    char stage[64], live[48], old[64], elf_p[96], sig_p[96], man_p[96];
+    snprintf(stage, sizeof(stage), "%s/%s", AS_NEW_ROOT, a.id);
+    snprintf(live,  sizeof(live),  "/apps/%s", a.id);
+    snprintf(old,   sizeof(old),   "%s/%s", AS_OLD_ROOT, a.id);
+    snprintf(elf_p, sizeof(elf_p), "%s/app.elf",      stage);
+    snprintf(sig_p, sizeof(sig_p), "%s/app.elf.sig",  stage);
+    snprintf(man_p, sizeof(man_p), "%s/manifest.ini", stage);
+
+    /* 1. Stage. Nothing under /apps is touched until everything checks out. */
+    as_rm_tree(stage);
+    as_mkdir(AS_STAGE_ROOT); as_mkdir(AS_NEW_ROOT); as_mkdir(AS_OLD_ROOT);
+    if (!SD_MMC.mkdir(stage)) { as_modal("Install failed", "SD write error", MK_PAL::ERR); return false; }
+
+    as_status("Downloading app...", MK_PAL::ACCENT);
+    bool ok = as_download(a.elf, elf_p, a.elf_size, a.elf_sha256, "app.elf") &&
+              as_download(a.sig, sig_p, AS_SIG_BYTES, nullptr, "signature") &&
+              as_download(a.manifest, man_p, a.man_size, a.man_sha256, "manifest");
+    if (!ok) { as_rm_tree(stage); return false; }
+
+    /* 2. Verify the detached Ed25519 signature — the runtime check elf_runner
+     *    repeats on every launch, done here so a bad app is never installed. */
+    as_status("Verifying signature...", MK_PAL::ACCENT);
+    AsVerify v = as_verify_elf(elf_p, sig_p);
+    if (v != AS_V_OK) {
+        as_rm_tree(stage);
+        if (v == AS_V_BAD_SIG)     as_modal("Signature invalid", "App rejected (not trusted)", MK_PAL::ERR);
+        else if (v == AS_V_NO_MEM) as_modal("Out of memory", "Could not check the signature", MK_PAL::ERR);
+        else                       as_modal("Install failed", "SD read error", MK_PAL::ERR);
         return false;
     }
 
-    snprintf(url, sizeof(url), "%s%s", AS_BASE, a.manifest);
-    if (!as_http_get_to_file(url, man_p)) { SD_MMC.remove(elf_p); SD_MMC.remove(sig_p); as_modal("Download failed", "manifest", MK_PAL::ERR); return false; }
-
-    /* Commit: replace any existing files with the verified downloads. */
-    SD_MMC.remove(elf_f); SD_MMC.remove(sig_f); SD_MMC.remove(man_f);
-    bool ok = SD_MMC.rename(elf_p, elf_f) && SD_MMC.rename(sig_p, sig_f) && SD_MMC.rename(man_p, man_f);
-    if (!ok) { SD_MMC.remove(elf_p); SD_MMC.remove(sig_p); SD_MMC.remove(man_p);
-               as_modal("Install failed", "SD write error", MK_PAL::ERR); return false; }
+    /* 3. Swap: two directory renames. Whatever happens, either the previous
+     *    install or the new one is in place (app_store_recover finishes the
+     *    job after a power loss between the two renames). */
+    as_mkdir("/apps");
+    bool had_old = SD_MMC.exists(live);
+    if (had_old && (!as_rm_tree(old) || !SD_MMC.rename(live, old))) {
+        as_rm_tree(stage);
+        as_modal("Install failed", "SD write error", MK_PAL::ERR);
+        return false;
+    }
+    if (!SD_MMC.rename(stage, live)) {
+        if (had_old) SD_MMC.rename(old, live);
+        as_rm_tree(stage);
+        as_modal("Install failed", "SD write error", MK_PAL::ERR);
+        return false;
+    }
+    if (had_old && !as_carry_over(a.id)) log_w("app_store: clean-up of %s deferred", old);
     return true;
 }
 
 /* ── Browse list + main flow. ───────────────────────────────────────────── */
-static const char* state_label(int s) { return s == AS_INSTALLED ? "installed" : s == AS_UPDATE ? "UPDATE" : "install"; }
+static void as_state_label(const StoreApp& a, char* out, size_t n)
+{
+    if (!a.fw_ok) { snprintf(out, n, "v%s  needs FW %s", a.version, a.min_fw); return; }
+    const char* s = a.state == AS_INSTALLED ? "installed" : a.state == AS_UPDATE ? "UPDATE"
+                  : a.state == AS_NEWER ? "newer installed" : "install";
+    snprintf(out, n, "v%s  %s", a.version, s);
+}
 
 static void as_draw_list(int sel, int top)
 {
@@ -332,8 +484,8 @@ static void as_draw_list(int sel, int top)
     const int rows = 5;
     for (int r = 0; r < rows && top + r < s_napps; ++r) {
         int i = top + r;
-        char sub[40];
-        snprintf(sub, sizeof(sub), "v%s  %s", s_apps[i].version, state_label(s_apps[i].state));
+        char sub[48];
+        as_state_label(s_apps[i], sub, sizeof(sub));
         MK_TUI::drawMenuItem(lcd, r, s_apps[i].name, sub, i == sel);
     }
     MK_TUI::drawFooter(lcd, "Install", "Exit");
@@ -342,19 +494,9 @@ static void as_draw_list(int sel, int top)
 void app_store_run(DEVICES* dev)
 {
     s_dev = dev;
+    app_store_recover();
     if (!as_wifi_connect()) return;
-
-    as_status("Fetching catalog...", MK_PAL::ACCENT);
-    const size_t CAP = 16384;
-    uint8_t* buf = (uint8_t*)heap_caps_malloc(CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) { as_modal("Out of memory", "", MK_PAL::ERR); return; }
-    int n = as_http_get(AS_CATALOG, buf, CAP - 1);
-    if (n <= 0) { heap_caps_free(buf); as_modal("Catalog fetch failed", "Check WiFi", MK_PAL::ERR); return; }
-    buf[n] = 0;
-    s_napps = as_parse_catalog((const char*)buf, n);
-    heap_caps_free(buf);
-    if (s_napps == 0) { as_modal("No apps in catalog", "", MK_PAL::WARN); return; }
-    as_mark_states();
+    if (!as_load_catalog()) return;
 
     int sel = 0, top = 0;
     const int rows = 5;
@@ -378,10 +520,19 @@ void app_store_run(DEVICES* dev)
         if (sel > top + rows - 1) top = sel - rows + 1;
         if (a) {
             const StoreApp& app = s_apps[sel];
+            char l2[64];
+            if (!app.fw_ok) {
+                snprintf(l2, sizeof(l2), "Needs firmware %s or newer", app.min_fw);
+                as_modal(app.name, l2, MK_PAL::WARN);
+                continue;
+            }
             if (app.state == AS_INSTALLED) {
-                if (!as_confirm(app.name, "Already installed — reinstall?", "Yes", "No")) continue;
+                if (!as_confirm(app.name, "Already installed - reinstall?", "Yes", "No")) continue;
+            } else if (app.state == AS_NEWER) {
+                snprintf(l2, sizeof(l2), "Newer installed - get v%s?", app.version);
+                if (!as_confirm(app.name, l2, "Yes", "No")) continue;
             } else {
-                char l2[48]; snprintf(l2, sizeof(l2), "by %s  v%s", app.author, app.version);
+                snprintf(l2, sizeof(l2), "by %s  v%s", app.author, app.version);
                 if (!as_confirm(app.name, l2, "Install", "Back")) continue;
             }
             if (as_install(app)) {

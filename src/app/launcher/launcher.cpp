@@ -859,6 +859,7 @@ void Launcher::processNavEvents()
                  * SD and rebuild the grid with native tiles (kept off the boot
                  * path so boot stays fast). */
                 if (!_nativeScanned) {
+                    app_store_recover();     /* finish an interrupted install first */
                     native_apps_scan();
                     _nativeScanned = true;
                     loadAppsMenu();

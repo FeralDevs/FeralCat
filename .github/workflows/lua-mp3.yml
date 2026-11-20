@@ -27,6 +27,11 @@ jobs:
         run: cmake --build build/native --config Debug --parallel 2
       - name: Run all 12 suites
         run: ctest --test-dir build/native -C Debug --output-on-failure
+      - name: App Store catalog tests
+        run: |
+          cmake -S test/app_store -B build/app_store -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build/app_store --config Debug
+          ctest --test-dir build/app_store -C Debug --output-on-failure
       - name: Retain test logs and actual LVGL renders
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

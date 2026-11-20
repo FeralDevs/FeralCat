@@ -8,9 +8,16 @@
  * app_store_request(); the launcher notices the pending request in its GUI loop
  * and runs the blocking full-screen takeover (same model as firmware_update).
  *
- * Trust model: single-key, curated. Every published app is signed with the
- * FeralCat release key and verified here against APP_SIGN_PUBKEY — a tampered
- * catalog can only offer apps that still fail verification.
+ * Trust model: single-key, curated. catalog.json is signed with the FeralCat
+ * release key (catalog.json.sig) and verified against APP_SIGN_PUBKEY before it
+ * is parsed; it pins the size and SHA-256 of each app.elf and manifest.ini, so
+ * the manifest is covered too. Every app.elf additionally carries its own
+ * release-key signature (checked here and again by elf_runner at launch). A
+ * monotonically increasing catalog "seq" stops replay of an older catalog.
+ *
+ * Installs are atomic: files are staged under /.appstore/new/<id>, checked,
+ * then swapped into /apps/<id> by directory rename, so a failed or interrupted
+ * install never leaves a working app deleted (see app_store_recover).
  */
 #pragma once
 
@@ -23,6 +30,10 @@ void app_store_request(void);
 
 /* Launcher → returns 1 (and clears the flag) if the store was requested. */
 int app_store_take_pending(void);
+
+/* Finish or roll back an App Store install interrupted by power loss. Cheap
+ * when there is nothing to do; call before scanning /apps. */
+void app_store_recover(void);
 
 #ifdef __cplusplus
 }

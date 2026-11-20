@@ -67,6 +67,9 @@ extern "C" {
 /* ELF-loader spike: crash breadcrumb (survives reboot to locate a hard fault). */
 #define PKEY_ELF_STAGE      "elf_stg"    /* int  last ELF-load step reached           */
 
+/* App Store: highest signed catalog "seq" verified so far (rollback guard). */
+#define PKEY_STORE_SEQ      "store_seq"  /* u32  0 = never fetched                    */
+
 /* Internal — do not read/write from application code */
 #define PKEY_NVS_VER        "nvs_ver"   /* int  schema version sentinel             */
 
