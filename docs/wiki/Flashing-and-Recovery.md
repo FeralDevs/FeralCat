@@ -6,14 +6,16 @@
 |---|---|---|
 | **First install / coming from stock** | `feralcat-OTA-merged-0x0.bin` | USB flash at `0x0` (once) |
 | **Already on this firmware** | *nothing* | **Firmware → Update over WiFi**, or SD |
-| **Updating manually** | `firmware.bin` | SD → **Update from SD**, or USB at `0x10000` |
+| **Updating manually** | `firmware.bin` + `firmware.bin.sig` | SD → **Update from SD**, or USB at `0x10000` |
 
 The **merged image** is the whole chip (bootloader + partition table + app). You
 need it once because a plain app flash can't fix the bootloader (it must be
 **DIO** or it bootloops) or install the dual-OTA partition table. After that,
 updates are just `firmware.bin`. Downloads are on the
 [Releases page](https://github.com/FeralDevs/FeralCat/releases);
-verify against `SHA256SUMS.txt`.
+verify against `SHA256SUMS.txt`. Each image also has a detached Ed25519
+signature (`*.sig`, release key); the device checks `firmware.bin.sig` before an
+SD/WiFi update — keep it next to `firmware.bin` on the card.
 
 ## Entering download mode
 

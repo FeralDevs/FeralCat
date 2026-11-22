@@ -42,8 +42,25 @@ meowsign sign   ~/Projects/MeowKit/keys/app_signing_seed.bin \
 meowsign verify <pubkey-hex> app.elf app.elf.sig
 ```
 
+## Firmware images
+
+The same key signs the release firmware (`firmware.bin`, merged image) as a
+detached `*.sig`. The device verifies `firmware.bin.sig` while streaming the
+update (`meow_fw_verify_*` in `src/system/app_sign.cpp`). Signing is part of the
+release recipe:
+
+```bash
+tools/release/sign_release.sh vX.Y.Z ~/Projects/MeowKit/keys/app_signing_seed.bin
+```
+
+It signs both images, verifies them against `app_signing.pub`, and refreshes
+`releases/SHA256SUMS.txt`. Upload both `.sig` files to the GitHub release; the
+`Verify release signatures` workflow fails if one is missing or invalid.
+
 ## Rotating the key
 
 `meowsign keygen` a new seed, paste the printed `APP_SIGN_PUBKEY` into
 `src/system/app_sign.cpp`, rebuild + reflash firmware, and re-sign every app.
-Old signatures stop verifying (that's the point).
+Old signatures stop verifying (that's the point). Firmware too: a device on the
+old key will reject a release signed with the new one, so rotation needs a
+transition release (or a USB/installer flash).

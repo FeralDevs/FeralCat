@@ -67,6 +67,8 @@ Two artifacts in [`releases/`](releases/) (checksums in
 [`SHA256SUMS.txt`](releases/SHA256SUMS.txt)):
 - **`feralcat-OTA-merged-0x0.bin`** — the complete image, flashed **once** over USB.
 - **`firmware.bin`** — the app image used for **SD‑card updates** afterwards.
+- **`*.sig`** — Ed25519 signatures (release key). The device checks
+  `firmware.bin.sig` before an SD/WiFi update; an invalid one is refused.
 
 **First time (USB):**
 1. Enter download mode — open **Firmware → USB Download Mode → A**, or power off,
@@ -80,8 +82,8 @@ Two artifacts in [`releases/`](releases/) (checksums in
   the WiFi you saved in **Settings ▸ WiFi**, checks this repo's latest release,
   and if it's newer, downloads `firmware.bin` to the SD card and offers to flash
   it — all on‑device.
-- **Manual SD:** copy `firmware.bin` to the SD‑card root as `firmware.bin` →
-  **Firmware → Update from SD → A**.
+- **Manual SD:** copy `firmware.bin` **and `firmware.bin.sig`** to the SD‑card
+  root → **Firmware → Update from SD → A**.
 
 Full guide: [`docs/SD-UPDATE.md`](docs/SD-UPDATE.md).
 
@@ -102,7 +104,8 @@ SD root/
 │  └─ trackerdetect/         ← Tracker Detect
 ├─ scripts/                  ← Berry .be scripts (Script Runner)
 ├─ music/                   ← music for MeowPlayer
-└─ firmware.bin              ← optional, for SD updates
+├─ firmware.bin              ← optional, for SD updates
+└─ firmware.bin.sig          ← its signature (from the same release)
 ```
 
 - Each app is a **signed** `app.elf` + detached `app.elf.sig` + a `manifest.ini`

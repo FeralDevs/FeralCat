@@ -1,0 +1,61 @@
+name: Verify release signatures
+
+# Guard rail for signed firmware updates: every published release must carry
+# firmware.bin.sig and feralcat-OTA-merged-0x0.bin.sig that verify against the
+# release public key in this repo (tools/app_signing/app_signing.pub). Devices
+# check firmware.bin.sig before flashing; a release without a valid signature
+# would be refused (or warned about) on-device, so fail loudly here instead.
+#
+# Signing happens offline (tools/release/sign_release.sh) — the private seed is
+# never available to CI. This workflow only verifies.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify, e.g. v0.12.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build meowsign
+        run: tools/app_signing/build.sh
+
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          mkdir -p assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir assets \
+            --pattern 'firmware.bin' --pattern 'firmware.bin.sig' \
+            --pattern 'feralcat-OTA-merged-0x0.bin' --pattern 'feralcat-OTA-merged-0x0.bin.sig'
+          ls -l assets
+
+      - name: Verify signatures
+        run: |
+          PUB="$(tr -d '[:space:]' < tools/app_signing/app_signing.pub)"
+          fail=0
+          for img in firmware.bin feralcat-OTA-merged-0x0.bin; do
+            if [ ! -f "assets/$img" ]; then
+              echo "::error::$img is missing from the release"; fail=1; continue
+            fi
+            if [ ! -f "assets/$img.sig" ]; then
+              echo "::error::$img.sig is missing — sign with tools/release/sign_release.sh and upload it"; fail=1; continue
+            fi
+            if tools/app_signing/meowsign verify "$PUB" "assets/$img" "assets/$img.sig"; then
+              echo "$img: signature OK"
+            else
+              echo "::error::$img.sig does not verify against app_signing.pub"; fail=1
+            fi
+          done
+          exit $fail
