@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include "soc/rtc_cntl_reg.h"
 #include "soc/soc.h"
+#include "system/ota_rollback.h"
 
 MeowKit meowkit;
 
@@ -21,4 +22,8 @@ void setup(){
     meowkit.Setup();
 }
 
-void loop() { meowkit.Loop();  }
+void loop()
+{
+    meowkit.Loop();
+    ota_rollback_tick();   /* confirm a fresh OTA image once the UI runs */
+}

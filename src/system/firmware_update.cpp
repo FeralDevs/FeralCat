@@ -17,6 +17,7 @@
 #include "../app/app_common/mk_tui.h"
 #include "persist.h"
 #include "app_sign.h"
+#include "ota_rollback.h"
 
 /* GitHub repo that hosts the releases. "latest" resolves to the newest
  * published release; the assets are then fetched by that exact tag, so the
@@ -190,6 +191,9 @@ static void fwu_sd_update()
         }
     }
 
+    /* Reaching the updater proves this image works; confirm it before the
+     * other slot (our rollback target) is overwritten. */
+    ota_rollback_confirm();
     if (!Update.begin(sz)) { f.close(); fwu_modal("Update init failed", Update.errorString(), MK_PAL::ERR); return; }
 
     meow_fw_verify_ctx vctx;
