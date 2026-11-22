@@ -29,6 +29,7 @@ static long read_file(const char *path, uint8_t **out)
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     if (n < 0) { fclose(f); return -1; }
     uint8_t *buf = malloc(n ? n : 1);
+    if (!buf) { fclose(f); return -1; }
     if (fread(buf, 1, n, f) != (size_t)n) { fclose(f); free(buf); return -1; }
     fclose(f); *out = buf; return n;
 }
@@ -82,8 +83,8 @@ int main(int argc, char **argv)
     }
 
     if (!strcmp(argv[1], "pub") && argc == 3) {
-        uint8_t *seed; long n = read_file(argv[2], &seed);
-        if (n != 32) { fprintf(stderr, "meowsign: seed must be 32 bytes\n"); return 1; }
+        uint8_t *seed = NULL; long n = read_file(argv[2], &seed);
+        if (n != 32) { free(seed); fprintf(stderr, "meowsign: seed must be 32 bytes\n"); return 1; }
         uint8_t sk[64], pub[32];
         crypto_ed25519_key_pair(sk, pub, seed);
         crypto_wipe(sk, sizeof sk); free(seed);
@@ -92,14 +93,14 @@ int main(int argc, char **argv)
     }
 
     if (!strcmp(argv[1], "sign") && argc == 5) {
-        uint8_t *seed; long sn = read_file(argv[2], &seed);
-        if (sn != 32) { fprintf(stderr, "meowsign: seed must be 32 bytes\n"); return 1; }
-        uint8_t *msg; long mn = read_file(argv[3], &msg);
-        if (mn < 0) { free(seed); return 1; }
+        uint8_t *seed = NULL; long sn = read_file(argv[2], &seed);
+        if (sn != 32) { free(seed); fprintf(stderr, "meowsign: seed must be 32 bytes\n"); return 1; }
+        uint8_t *msg = NULL; long mn = read_file(argv[3], &msg);
+        if (mn < 0) { crypto_wipe(seed, 32); free(seed); return 1; }
         uint8_t sk[64], pub[32], sig[64];
         crypto_ed25519_key_pair(sk, pub, seed);
         crypto_ed25519_sign(sig, sk, msg, mn);
-        crypto_wipe(sk, sizeof sk); free(seed); free(msg);
+        crypto_wipe(sk, sizeof sk); crypto_wipe(seed, 32); free(seed); free(msg);
         if (write_file(argv[4], sig, 64)) return 1;
         fprintf(stderr, "meowsign: signed %s (%ld bytes) -> %s\n", argv[3], mn, argv[4]);
         return 0;
@@ -109,9 +110,14 @@ int main(int argc, char **argv)
         /* argv[2] = 64-hex-char public key */
         if (strlen(argv[2]) != 64) { fprintf(stderr, "meowsign: pub hex must be 64 chars\n"); return 1; }
         uint8_t pub[32];
-        for (int i = 0; i < 32; i++) sscanf(argv[2] + 2*i, "%2hhx", &pub[i]);
-        uint8_t *msg; long mn = read_file(argv[3], &msg);
-        uint8_t *sig; long sgn = read_file(argv[4], &sig);
+        for (int i = 0; i < 32; i++) {
+            if (sscanf(argv[2] + 2*i, "%2hhx", &pub[i]) != 1) {
+                fprintf(stderr, "meowsign: pub hex is not hex\n"); return 1;
+            }
+        }
+        /* NULL so the error path can free() whichever read did not happen */
+        uint8_t *msg = NULL; long mn = read_file(argv[3], &msg);
+        uint8_t *sig = NULL; long sgn = read_file(argv[4], &sig);
         if (mn < 0 || sgn != 64) { free(msg); free(sig); return 1; }
         int rc = crypto_ed25519_check(sig, pub, msg, mn);
         free(msg); free(sig);
