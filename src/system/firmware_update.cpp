@@ -16,13 +16,20 @@
 #include "../bsp/config.h"          /* MEOWGOTCHI_FW_VERSION */
 #include "../app/app_common/mk_tui.h"
 #include "persist.h"
+#include "app_sign.h"
 
-/* GitHub repo that hosts the releases. "latest" always resolves to the newest
- * published release, so these URLs never need bumping per version. */
+/* GitHub repo that hosts the releases. "latest" resolves to the newest
+ * published release; the assets are then fetched by that exact tag, so the
+ * image and its signature always come from the same release. (Builds before
+ * v0.12 fetch .../releases/latest/download/firmware.bin — keep that asset name.) */
 #define OTA_REPO      "FeralDevs/FeralCat"
 #define OTA_LATEST    "https://github.com/" OTA_REPO "/releases/latest"
-#define OTA_FIRMWARE  OTA_LATEST "/download/firmware.bin"
+#define OTA_DOWNLOAD  "https://github.com/" OTA_REPO "/releases/download/"
 #define OTA_UA        "MeowGotchi-OTA"
+
+/* SD paths. The detached Ed25519 signature sits next to the image. */
+#define FW_PATH       "/firmware.bin"
+#define FW_SIG_PATH   "/firmware.bin.sig"
 
 #define FWU_ROWS 3
 
@@ -85,11 +92,12 @@ static void fwu_status(const char* line, uint32_t color)
 
 /* Two-line Yes/No prompt. A = true, B = false. */
 static bool fwu_confirm(const char* line1, const char* line2,
-                        const char* btnA, const char* btnB)
+                        const char* btnA, const char* btnB,
+                        const char* header = "WiFi Update")
 {
     LGFX_Class& lcd = s_dev->Lcd;
     MK_TUI::clearScreen(lcd);
-    MK_TUI::drawHeader(lcd, "WiFi Update");
+    MK_TUI::drawHeader(lcd, header);
     lcd.setFont(&fonts::efontCN_16);
     lcd.setTextColor((uint32_t)MK_PAL::TEXT_PRI, (uint32_t)MK_PAL::BLACK);
     lcd.setCursor(MK_LAYOUT::PAD, 96);
@@ -141,13 +149,38 @@ static void fwu_sd_update()
     }
     root.close();
 
-    File f = SD_MMC.open("/firmware.bin", FILE_READ);
+    File f = SD_MMC.open(FW_PATH, FILE_READ);
     if (!f || f.isDirectory()) { if (f) f.close();
         fwu_modal("firmware.bin not found", "Copy it to the SD root", MK_PAL::ERR); return; }
 
     size_t sz = f.size();
     if (sz < 0x10000) { f.close(); fwu_modal("Image too small", "Not a valid firmware.bin", MK_PAL::ERR); return; }
+
+    /* Release images carry a detached Ed25519 signature (release key, same as
+     * apps). Phase 1 of the rollout: a present signature MUST verify; a missing
+     * one only warns, so community/self-built images still flash. The check
+     * runs over the very bytes written to flash, and the Updater withholds the
+     * image header until Update.end(), so a rejected image never becomes
+     * bootable — not even on power loss mid-write. */
+    uint8_t sig[64];
+    bool signed_img = false;
+    File sf = SD_MMC.open(FW_SIG_PATH, FILE_READ);
+    if (sf && !sf.isDirectory()) {
+        bool sig_ok = sf.size() == sizeof(sig) && sf.read(sig, sizeof(sig)) == (int)sizeof(sig);
+        sf.close();
+        if (!sig_ok) { f.close(); fwu_modal("Bad signature file", "Expected 64-byte .sig", MK_PAL::ERR); return; }
+        signed_img = true;
+    } else {
+        if (sf) sf.close();
+        if (!fwu_confirm("Unsigned firmware", "Flash anyway?", "Flash", "Cancel", "SD Update")) {
+            f.close(); return;
+        }
+    }
+
     if (!Update.begin(sz)) { f.close(); fwu_modal("Update init failed", Update.errorString(), MK_PAL::ERR); return; }
+
+    meow_fw_verify_ctx vctx;
+    if (signed_img) meow_fw_verify_begin(&vctx, sig);
 
     /* Static progress screen (only the bar/percent update each step). */
     MK_TUI::clearScreen(lcd);
@@ -159,6 +192,9 @@ static void fwu_sd_update()
     lcd.setTextColor((uint32_t)MK_PAL::ERR, (uint32_t)MK_PAL::BLACK);
     lcd.setCursor(MK_LAYOUT::PAD, MK_LAYOUT::CONTENT_Y + 38);
     lcd.printf("Do NOT power off.");
+    lcd.setTextColor((uint32_t)(signed_img ? MK_PAL::OK : MK_PAL::TEXT_SEC), (uint32_t)MK_PAL::BLACK);
+    lcd.setCursor(MK_LAYOUT::PAD, MK_LAYOUT::CONTENT_Y + 60);
+    lcd.printf(signed_img ? "Signed release image" : "Unsigned image");
 
     static uint8_t buf[4096];
     size_t done = 0;
@@ -166,8 +202,10 @@ static void fwu_sd_update()
     while (f.available()) {
         int n = f.read(buf, sizeof(buf));
         if (n <= 0) break;
+        if (signed_img) meow_fw_verify_update(&vctx, buf, n);
         if ((int)Update.write(buf, n) != n) {
             f.close(); Update.abort();
+            if (signed_img) crypto_wipe(&vctx, sizeof(vctx));
             fwu_modal("Write error", Update.errorString(), MK_PAL::ERR);
             return;
         }
@@ -183,6 +221,18 @@ static void fwu_sd_update()
         }
     }
     f.close();
+
+    if (done != sz) {
+        Update.abort();
+        if (signed_img) crypto_wipe(&vctx, sizeof(vctx));
+        fwu_modal("Read error", "firmware.bin incomplete", MK_PAL::ERR);
+        return;
+    }
+    if (signed_img && !meow_fw_verify_final(&vctx)) {
+        Update.abort();   /* header never written → the slot stays unbootable */
+        fwu_modal("Bad signature - rejected", "Custom build? Delete .sig", MK_PAL::ERR);
+        return;
+    }
 
     if (Update.end(true)) {
         /* Auto-reboot into the freshly-written slot. Must NOT use fwu_modal here:
@@ -272,20 +322,24 @@ static bool fwu_fetch_latest_tag(char* out, size_t n)
     return true;
 }
 
-/* Stream the latest firmware.bin to the SD card root with a progress bar. */
-static bool fwu_download_to_sd(const char* tag)
+/* Release tags go into a URL path — accept only the characters a tag uses. */
+static bool fwu_tag_ok(const char* tag)
 {
-    /* Make sure the SD is mounted (launcher mounts the global SD_MMC). */
-    File probe = SD_MMC.open("/");
-    if (!probe) {
-        SD_MMC.end();
-        if (!SD_MMC.begin("/sdcard", true, false, 10000) || !(probe = SD_MMC.open("/"))) {
-            fwu_modal("No SD card", "Insert a card and retry", MK_PAL::ERR);
-            return false;
-        }
-    }
-    probe.close();
+    if (!tag[0]) return false;
+    for (const char* p = tag; *p; ++p)
+        if (!isalnum((unsigned char)*p) && *p != '.' && *p != '-' && *p != '_') return false;
+    return true;
+}
 
+enum FetchResult { FETCH_OK, FETCH_MISSING, FETCH_FAILED };
+
+/* GET `url` into SD file `dest` (any previous copy is replaced). `progress`
+ * draws the bar (for the big image; the 64-byte .sig is silent). Sizes outside
+ * [min_sz, max_sz] are rejected. HTTP 404 → FETCH_MISSING; any other failure
+ * shows its own error modal and returns FETCH_FAILED. */
+static FetchResult fwu_fetch_to_sd(const char* url, const char* dest,
+                                   int min_sz, int max_sz, const char* progress)
+{
     WiFiClientSecure client;
     client.setInsecure();
 
@@ -293,35 +347,36 @@ static bool fwu_download_to_sd(const char* tag)
     http.setUserAgent(OTA_UA);
     http.setConnectTimeout(10000);
     http.setTimeout(15000);
-    if (!http.begin(client, OTA_FIRMWARE)) { fwu_modal("Download failed", "Connect error", MK_PAL::ERR); return false; }
+    if (!http.begin(client, url)) { fwu_modal("Download failed", "Connect error", MK_PAL::ERR); return FETCH_FAILED; }
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);   /* → objects.githubusercontent.com */
 
     int code = http.GET();
+    if (code == HTTP_CODE_NOT_FOUND) { http.end(); return FETCH_MISSING; }
     if (code != HTTP_CODE_OK) {
         http.end();
         char msg[24]; snprintf(msg, sizeof(msg), "HTTP %d", code);
         fwu_modal("Download failed", msg, MK_PAL::ERR);
-        return false;
+        return FETCH_FAILED;
     }
 
     int total = http.getSize();          /* -1 if unknown */
-    if (total > 0 && total < 0x10000) {  /* way too small to be a real image */
-        http.end(); fwu_modal("Bad image size", "Aborting", MK_PAL::ERR); return false;
+    if (total >= 0 && (total < min_sz || total > max_sz)) {
+        http.end(); fwu_modal("Bad download size", "Aborting", MK_PAL::ERR); return FETCH_FAILED;
     }
 
-    /* Download to a temp name, then rename — a half-written /firmware.bin must
-     * never be left where the SD flasher would pick it up. */
-    SD_MMC.remove("/firmware.bin.part");
-    File f = SD_MMC.open("/firmware.bin.part", FILE_WRITE);
-    if (!f) { http.end(); fwu_modal("SD write failed", "Cannot open file", MK_PAL::ERR); return false; }
+    SD_MMC.remove(dest);
+    File f = SD_MMC.open(dest, FILE_WRITE);
+    if (!f) { http.end(); fwu_modal("SD write failed", "Cannot open file", MK_PAL::ERR); return FETCH_FAILED; }
 
     LGFX_Class& lcd = s_dev->Lcd;
-    MK_TUI::clearScreen(lcd);
-    MK_TUI::drawHeader(lcd, "WiFi Update");
-    lcd.setFont(&fonts::efontCN_16);
-    lcd.setTextColor((uint32_t)MK_PAL::TEXT_PRI, (uint32_t)MK_PAL::BLACK);
-    lcd.setCursor(MK_LAYOUT::PAD, MK_LAYOUT::CONTENT_Y + 16);
-    lcd.printf("Downloading %s", tag);
+    if (progress) {
+        MK_TUI::clearScreen(lcd);
+        MK_TUI::drawHeader(lcd, "WiFi Update");
+        lcd.setFont(&fonts::efontCN_16);
+        lcd.setTextColor((uint32_t)MK_PAL::TEXT_PRI, (uint32_t)MK_PAL::BLACK);
+        lcd.setCursor(MK_LAYOUT::PAD, MK_LAYOUT::CONTENT_Y + 16);
+        lcd.printf("Downloading %s", progress);
+    }
 
     WiFiClient* stream = http.getStreamPtr();
     static uint8_t buf[4096];
@@ -333,10 +388,10 @@ static bool fwu_download_to_sd(const char* tag)
         if (avail) {
             int n = stream->readBytes(buf, avail > sizeof(buf) ? sizeof(buf) : avail);
             if (n <= 0) break;
-            if ((int)f.write(buf, n) != n) { ok = false; break; }
+            if (done + n > max_sz || (int)f.write(buf, n) != n) { ok = false; break; }
             done += n;
             idle_since = millis();
-            if (total > 0) {
+            if (progress && total > 0) {
                 int pct = (int)((int64_t)done * 100 / total);
                 if (pct != last) {
                     last = pct;
@@ -355,15 +410,53 @@ static bool fwu_download_to_sd(const char* tag)
     f.close();
     http.end();
 
-    if (!ok || (total > 0 && done < total)) {
-        SD_MMC.remove("/firmware.bin.part");
+    if (!ok || (total > 0 && done < total) || done < min_sz) {
+        SD_MMC.remove(dest);
         fwu_modal("Download incomplete", "Check WiFi and retry", MK_PAL::ERR);
+        return FETCH_FAILED;
+    }
+    return FETCH_OK;
+}
+
+/* Download firmware.bin (+ firmware.bin.sig, if the release has one) of `tag`
+ * to the SD card root. Both land under .part names and are only renamed into
+ * place once complete, so the SD flasher never sees a half-file or an image
+ * paired with a stale signature from an earlier download. */
+static bool fwu_download_to_sd(const char* tag)
+{
+    /* Make sure the SD is mounted (launcher mounts the global SD_MMC). */
+    File probe = SD_MMC.open("/");
+    if (!probe) {
+        SD_MMC.end();
+        if (!SD_MMC.begin("/sdcard", true, false, 10000) || !(probe = SD_MMC.open("/"))) {
+            fwu_modal("No SD card", "Insert a card and retry", MK_PAL::ERR);
+            return false;
+        }
+    }
+    probe.close();
+
+    if (!fwu_tag_ok(tag)) { fwu_modal("Bad release tag", tag, MK_PAL::ERR); return false; }
+
+    char url[160];
+    snprintf(url, sizeof(url), OTA_DOWNLOAD "%s/firmware.bin.sig", tag);
+    FetchResult sig = fwu_fetch_to_sd(url, FW_SIG_PATH ".part", 64, 64, nullptr);
+    if (sig == FETCH_FAILED) return false;
+
+    snprintf(url, sizeof(url), OTA_DOWNLOAD "%s/firmware.bin", tag);
+    FetchResult img = fwu_fetch_to_sd(url, FW_PATH ".part", 0x10000, 0x800000, tag);
+    if (img != FETCH_OK) {
+        SD_MMC.remove(FW_SIG_PATH ".part");
+        if (img == FETCH_MISSING) fwu_modal("Download failed", "HTTP 404", MK_PAL::ERR);
         return false;
     }
 
-    SD_MMC.remove("/firmware.bin");
-    if (!SD_MMC.rename("/firmware.bin.part", "/firmware.bin")) {
-        SD_MMC.remove("/firmware.bin.part");
+    SD_MMC.remove(FW_PATH);
+    SD_MMC.remove(FW_SIG_PATH);
+    if (!SD_MMC.rename(FW_PATH ".part", FW_PATH) ||
+        (sig == FETCH_OK && !SD_MMC.rename(FW_SIG_PATH ".part", FW_SIG_PATH))) {
+        SD_MMC.remove(FW_PATH ".part");
+        SD_MMC.remove(FW_PATH);
+        SD_MMC.remove(FW_SIG_PATH ".part");
         fwu_modal("SD write failed", "Rename error", MK_PAL::ERR);
         return false;
     }
