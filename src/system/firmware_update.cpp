@@ -27,6 +27,19 @@
 #define OTA_DOWNLOAD  "https://github.com/" OTA_REPO "/releases/download/"
 #define OTA_UA        "MeowGotchi-OTA"
 
+/* Mozilla root-CA bundle that ships precompiled in the Arduino core's mbedTLS
+ * (IDF CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL). Verifying the server
+ * keeps a network attacker from serving an older, validly-signed release
+ * (downgrade) or a fake "latest" tag; image integrity itself comes from the
+ * signature. Cert dates are not checked (no MBEDTLS_HAVE_TIME_DATE), so this
+ * works before the clock is synced. */
+extern const uint8_t x509_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+
+static void fwu_tls(WiFiClientSecure& client)
+{
+    client.setCACertBundle(x509_crt_bundle_start);
+}
+
 /* SD paths. The detached Ed25519 signature sits next to the image. */
 #define FW_PATH       "/firmware.bin"
 #define FW_SIG_PATH   "/firmware.bin.sig"
@@ -295,7 +308,7 @@ static bool fwu_wifi_connect()
 static bool fwu_fetch_latest_tag(char* out, size_t n)
 {
     WiFiClientSecure client;
-    client.setInsecure();
+    fwu_tls(client);
 
     HTTPClient http;
     http.setUserAgent(OTA_UA);
@@ -341,7 +354,7 @@ static FetchResult fwu_fetch_to_sd(const char* url, const char* dest,
                                    int min_sz, int max_sz, const char* progress)
 {
     WiFiClientSecure client;
-    client.setInsecure();
+    fwu_tls(client);
 
     HTTPClient http;
     http.setUserAgent(OTA_UA);
