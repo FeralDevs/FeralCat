@@ -24,6 +24,21 @@ An app runs if **either**:
 tools/app_signing/build.sh      # -> tools/app_signing/meowsign
 ```
 
+## Build an app, check all apps
+
+```bash
+"sd files/apps/build_app.sh" "sd files/apps/rogueradar"   # -> app.elf, then sign it
+tools/app_signing/check_apps.sh                           # what CI runs
+```
+
+`build_app.sh` uses the PlatformIO xtensa toolchain (`~/.platformio`, or
+`$PLATFORMIO_CORE_DIR`, `$XTENSA_BIN`) on Linux or macOS and falls back to
+`docker` + `meowkit-pio:local`. The build is reproducible, so
+`check_apps.sh` (CI: `.github/workflows/native-apps.yml`) rebuilds every
+app, fails if a committed `app.elf` differs from its `app_main.c`, and
+verifies each `app.elf.sig` against `APP_SIGN_PUBKEY` in `app_sign.cpp`.
+Changed an app? Rebuild **and** re-sign it in the same commit.
+
 ## Usage
 
 ```bash

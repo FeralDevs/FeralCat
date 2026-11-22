@@ -3,7 +3,7 @@ name: Lua apps and MP3
 on:
   pull_request:
   push:
-    branches: [feature/lua-apps-mp3-player, feature/lua-apps-mp3-english, meowkit-mine]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -25,7 +25,7 @@ jobs:
         run: cmake -S test/lua_apps -B build/native -DCMAKE_BUILD_TYPE=Debug
       - name: Build host tests
         run: cmake --build build/native --config Debug --parallel 2
-      - name: Run all 12 suites
+      - name: Run all suites (Lua, media, player UI, tracker)
         run: ctest --test-dir build/native -C Debug --output-on-failure
       - name: Retain test logs and actual LVGL renders
         if: always()
@@ -53,10 +53,17 @@ jobs:
         run: python -m pip install platformio==6.1.19
       - name: Build ESP32-S3 firmware
         run: python -m platformio run -e esp32s3box
+      - name: Read firmware version
+        id: version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^#define MEOWGOTCHI_FW_VERSION *"\(.*\)"/\1/p' src/bsp/config.h)
+          test -n "$version"
+          echo "name=firmware-${version}-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - name: Retain firmware for device testing
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: firmware-v0.8.1-lua.2
+          name: ${{ steps.version.outputs.name }}
           path: |
             .pio/build/esp32s3box/firmware.bin
             .pio/build/esp32s3box/firmware.elf

@@ -61,7 +61,7 @@ public:
             target->filtered_q8 = rssi * 256;
         }
         target->samples[target->sample_next] = static_cast<int8_t>(rssi);
-        target->sample_next = (target->sample_next + 1) % 5;
+        target->sample_next = static_cast<uint8_t>((target->sample_next + 1) % 5);
         if (target->sample_count < 5) ++target->sample_count;
         int8_t sorted[5];
         for (uint8_t i = 0; i < target->sample_count; ++i) sorted[i] = target->samples[i];
