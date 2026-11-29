@@ -7,6 +7,7 @@
 #include <SD_MMC.h>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 
 static native_app_t s_apps[NATIVE_APPS_MAX];
 static int          s_count = 0;
@@ -20,13 +21,15 @@ static void set_field(char* out, size_t n, const char* v)
     out[c] = '\0';
 }
 
-/* Read name= and icon= from /apps/<dir>/manifest.ini. Name falls back to the
- * directory name; icon defaults to empty (launcher picks a generic icon). */
+/* Read name=, icon=, api= and nes_api= from /apps/<dir>/manifest.ini. Name
+ * falls back to the directory name; icon defaults to empty (launcher picks a
+ * generic icon); a missing api= stays 0 (launcher treats it as api 1). */
 static void read_manifest(const char* dir, native_app_t* a)
 {
     strncpy(a->name, dir, sizeof(a->name) - 1);
     a->name[sizeof(a->name) - 1] = '\0';
     a->icon[0] = '\0';
+    a->api = 0;
     a->nes_api = 0;
 
     char path[80];
@@ -39,6 +42,13 @@ static void read_manifest(const char* dir, native_app_t* a)
         int len = f.readBytesUntil('\n', (uint8_t*)line, sizeof(line) - 1);
         line[len] = '\0';
         if      (strncmp(line, "name=", 5) == 0 && line[5]) set_field(a->name, sizeof(a->name), line + 5);
+        else if (strncmp(line, "api=", 4) == 0) {
+            char value[16]; set_field(value,sizeof(value),line+4);
+            // Malformed fails closed (reads as "needs newer firmware").
+            char* end = nullptr;
+            unsigned long v = strtoul(value, &end, 10);
+            a->api = (value[0] && end && *end == '\0' && v > 0 && v < 0xFFFFu) ? (unsigned)v : ~0u;
+        }
         else if (strncmp(line, "nes_api=", 8) == 0) {
             char value[16]; set_field(value,sizeof(value),line+8);
             // Unknown/malformed requirements fail closed, existing apps omit it.

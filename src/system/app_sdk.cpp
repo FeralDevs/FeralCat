@@ -28,6 +28,7 @@
 #include "usb_msc.h"                /* usb_msc_is_active */
 #include "system_sound.h"           /* share the codec with MeowPlayer / tracker beep */
 #include "screenshot.h"             /* A+B hold → screenshot of the canvas */
+#include <esp_wifi.h>                /* session end: promiscuous catch-all */
 
 /* Active device + lazily-allocated offscreen canvas for the current app run. */
 static DEVICES*           s_dev    = nullptr;
@@ -46,6 +47,13 @@ static uint32_t       s_trk_sel = 0;   /* selected candidate id (0 = none) */
 static meow::media::AudioService s_media;
 static bool s_tracker_audio_ready = false;   /* also: holds a system_sound suspend */
 static bool s_media_sound_held = false;     /* mk_media_begin suspended system_sound */
+
+/* Services begun during the current app session, cleared by the matching stop.
+ * A paused monitor reports running()==false but still owns promiscuous RX or
+ * the BLE stack, so app_sdk_session_end keys off "begun", not "running". */
+enum : uint8_t { SVC_DEAUTH = 1, SVC_FLOOD = 2, SVC_BLESPAM = 4,
+                 SVC_PROBE = 8, SVC_TRACKER = 16, SVC_MEDIA = 32 };
+static uint8_t s_svc = 0;
 
 /* Draw target: the canvas if it allocated, else straight to the LCD. */
 static inline void ensure_canvas()
@@ -189,11 +197,11 @@ int mk_wifi_scan(mk_ap_t* out, int max)
 }
 
 /* ── Deauth monitor service ─────────────────────────────────────────────── */
-void mk_deauth_begin(void)  { s_deauth.begin(); }
+void mk_deauth_begin(void)  { s_svc |= SVC_DEAUTH; s_deauth.begin(); }
 void mk_deauth_loop(void)   { s_deauth.loop(); }
 void mk_deauth_pause(void)  { s_deauth.pause(); }
 void mk_deauth_resume(void) { s_deauth.resume(); }
-void mk_deauth_stop(void)   { s_deauth.stop(); }
+void mk_deauth_stop(void)   { s_deauth.stop(); s_svc &= ~SVC_DEAUTH; }
 int  mk_deauth_running(void) { return s_deauth.running() ? 1 : 0; }
 
 void mk_deauth_stats(mk_deauth_stats_t* out)
@@ -236,11 +244,11 @@ int mk_deauth_attackers(mk_attacker_t* out, int max)
 }
 
 /* ── Beacon-flood monitor service ───────────────────────────────────────── */
-void mk_flood_begin(void)  { s_flood.begin(); }
+void mk_flood_begin(void)  { s_svc |= SVC_FLOOD; s_flood.begin(); }
 void mk_flood_loop(void)   { s_flood.loop(); }
 void mk_flood_pause(void)  { s_flood.pause(); }
 void mk_flood_resume(void) { s_flood.resume(); }
-void mk_flood_stop(void)   { s_flood.stop(); }
+void mk_flood_stop(void)   { s_flood.stop(); s_svc &= ~SVC_FLOOD; }
 int  mk_flood_running(void) { return s_flood.running() ? 1 : 0; }
 
 void mk_flood_stats(mk_flood_stats_t* out)
@@ -269,11 +277,11 @@ int mk_flood_history(uint16_t* out, int max)
 }
 
 /* ── BLE-spam monitor service ───────────────────────────────────────────── */
-void mk_blespam_begin(void)  { s_blespam.begin(); }
+void mk_blespam_begin(void)  { s_svc |= SVC_BLESPAM; s_blespam.begin(); }
 void mk_blespam_loop(void)   { s_blespam.loop(); }
 void mk_blespam_pause(void)  { s_blespam.pause(); }
 void mk_blespam_resume(void) { s_blespam.resume(); }
-void mk_blespam_stop(void)   { s_blespam.stop(); }
+void mk_blespam_stop(void)   { s_blespam.stop(); s_svc &= ~SVC_BLESPAM; }
 int  mk_blespam_running(void) { return s_blespam.running() ? 1 : 0; }
 
 void mk_blespam_stats(mk_blespam_stats_t* out)
@@ -303,11 +311,11 @@ int mk_blespam_history(uint16_t* out, int max)
 }
 
 /* ── Probe-request sniffer service ──────────────────────────────────────── */
-void mk_probe_begin(void)  { s_probe.begin(); }
+void mk_probe_begin(void)  { s_svc |= SVC_PROBE; s_probe.begin(); }
 void mk_probe_loop(void)   { s_probe.loop(); }
 void mk_probe_pause(void)  { s_probe.pause(); }
 void mk_probe_resume(void) { s_probe.resume(); }
-void mk_probe_stop(void)   { s_probe.stop(); }
+void mk_probe_stop(void)   { s_probe.stop(); s_svc &= ~SVC_PROBE; }
 int  mk_probe_running(void) { return s_probe.running() ? 1 : 0; }
 
 void mk_probe_stats(mk_probe_stats_t* out)
@@ -353,6 +361,7 @@ int mk_probe_devices(mk_probe_dev_t* out, int max)
 /* ── Tracker detector service ───────────────────────────────────────────── */
 void mk_tracker_begin(void)
 {
+    s_svc |= SVC_TRACKER;
     s_trk_sel = 0;
     s_trkfinder.reset();
     s_tracker.begin();
@@ -363,6 +372,7 @@ void mk_tracker_resume(void) { s_tracker.resume(); }
 void mk_tracker_stop(void)
 {
     s_tracker.stop(); s_trk_sel = 0; s_trkfinder.reset();
+    s_svc &= ~SVC_TRACKER;
     if (s_tracker_audio_ready && s_dev) {
         s_dev->io_exp.digitalWrite(HAL_IOEXP_PA_EN, LOW);
         s_dev->speaker.end();
@@ -465,6 +475,7 @@ void mk_tracker_finder(mk_tracker_finder_t* out)
 int mk_media_begin(void)
 {
     if (!s_dev) return 0;
+    s_svc |= SVC_MEDIA;
     if (s_tracker_audio_ready) {
         /* Tracker beep already holds the codec: move its suspend to the player. */
         s_dev->io_exp.digitalWrite(HAL_IOEXP_PA_EN, LOW);
@@ -491,6 +502,7 @@ int mk_media_begin(void)
 void mk_media_end(void)
 {
     s_media.end();
+    s_svc &= ~SVC_MEDIA;
     if (s_dev) s_dev->io_exp.digitalWrite(HAL_IOEXP_PA_EN, LOW);
     /* Only resume what mk_media_begin suspended: other services (NES) call
      * mk_media_end to stop a player and must keep system sound suspended. */
@@ -717,6 +729,41 @@ void app_sdk_init(DEVICES* dev)
     if (!registered) {
         if (esp_elf_register_symbol(MK_SDK_SYMS) == 0) registered = true;
     }
+}
+
+/* End of an ELF app run: an app may return from app_main with services still
+ * running (or paused), the codec still taken from system sound and the canvas
+ * still allocated. Tear all of that down so the next app — or the launcher —
+ * starts clean. Idempotent: only stops what this session began. */
+void app_sdk_session_end(void)
+{
+    if (s_svc & SVC_DEAUTH)  mk_deauth_stop();
+    if (s_svc & SVC_FLOOD)   mk_flood_stop();
+    if (s_svc & SVC_PROBE)   mk_probe_stop();
+    if (s_svc & SVC_BLESPAM) mk_blespam_stop();
+    /* Also covers a tracker beep without a tracker scan: mk_tracker_stop gives
+     * that codec suspend back, and TrackerMonitor::stop is safe uninitialised. */
+    if ((s_svc & SVC_TRACKER) || s_tracker_audio_ready || s_trk_sel) mk_tracker_stop();
+    /* mk_media_end resumes system sound only if mk_media_begin suspended it
+     * (s_media_sound_held), so this never double-resumes. */
+    if ((s_svc & SVC_MEDIA) || s_media_sound_held) mk_media_end();
+    s_svc = 0;
+
+    /* Built-in WiFi apps leave the radio in STA mode with promiscuous RX off;
+     * match that even if something slipped past the per-service stops. */
+    bool promisc = false;
+    if (esp_wifi_get_promiscuous(&promisc) == ESP_OK && promisc) {
+        esp_wifi_set_promiscuous(false);
+        esp_wifi_set_promiscuous_rx_cb(nullptr);
+    }
+
+    /* Free the ~150 KB PSRAM canvas; ensure_canvas re-creates it next run. */
+    if (s_canvas) {
+        s_canvas->deleteSprite();
+        delete s_canvas;
+        s_canvas = nullptr;
+    }
+    s_have = false;
 }
 
 /* Power-button → sleep, callable from any context (launcher home, launcher

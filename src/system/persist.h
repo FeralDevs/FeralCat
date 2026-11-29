@@ -64,8 +64,9 @@ extern "C" {
 #define PKEY_LUA_EN         "lua_en"     /* int  0|1      Lua installable-app platform */
 #define PKEY_ELF_UNSIGNED   "elf_unsig"  /* int  0|1      allow unsigned native ELF apps */
 
-/* ELF-loader spike: crash breadcrumb (survives reboot to locate a hard fault). */
-#define PKEY_ELF_STAGE      "elf_stg"    /* int  last ELF-load step reached           */
+/* Native ELF apps: crash breadcrumb (survives reboot to locate a hard fault). */
+#define PKEY_ELF_CRUMB      "elf_crumb"  /* str  "load|run:<dir>" while an app runs, unset otherwise */
+#define PKEY_ELF_STAGE      "elf_stg"    /* int  legacy breadcrumb — only erased now  */
 
 /* Internal — do not read/write from application code */
 #define PKEY_NVS_VER        "nvs_ver"   /* int  schema version sentinel             */

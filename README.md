@@ -109,6 +109,10 @@ SD root/
   (name + icon). Keep the three together — an app with a **missing or invalid
   signature won't run** unless you enable *Settings ▸ Features ▸ Allow unsigned
   apps*. The apps appear as tiles the first time you open the **Apps** menu.
+- `manifest.ini` `api=` declares the app ABI the app needs; apps that need a
+  newer one than the firmware provides are refused ("App needs newer firmware").
+  If an app crashes the device, the next boot says so and logs the details to
+  `/logs/crash.log` on the SD card (see the [Apps](docs/wiki/Apps.md) wiki page).
 - Building your own signed app? See [`tools/app_signing/`](tools/app_signing/)
   and [`sd files/apps/build_app.sh`](sd%20files/apps/build_app.sh).
 

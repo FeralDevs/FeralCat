@@ -15,6 +15,11 @@ class DEVICES;
  * Idempotent; call once after the display/drivers are up. */
 void app_sdk_init(DEVICES* dev);
 
+/* Call after an ELF app's entry returns: stops every service the app began
+ * (also paused ones), gives a held codec back to system sound and frees the
+ * app canvas. Idempotent; the next app run re-creates the canvas lazily. */
+void app_sdk_session_end(void);
+
 /* Power-button → sleep check, safe to call from any loop (returns true if it
  * slept). Called by mk_input_poll (ELF apps) and the launcher (home + apps). */
 bool app_sleep_check(void);

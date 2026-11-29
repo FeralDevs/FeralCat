@@ -43,6 +43,28 @@ in most apps.
 
 *(Stock apps not carried over: Music Player, Webserial, LED Matrix, AI Chat.)*
 
+## Native SD apps
+
+Native apps live on the SD card as `/apps/<dir>/` with a signed `app.elf`, its
+`app.elf.sig` and a `manifest.ini`. They appear as tiles the first time the
+apps grid is opened.
+
+- **`api=`** in `manifest.ini` is the app ABI version the app was built
+  against (missing = `1`). The firmware refuses an app whose `api=` is higher
+  than it supports (`MK_APP_API_VERSION` in `src/system/mk_app_abi.h`) with the
+  toast *"App needs newer firmware"* — update the firmware, then retry. A
+  malformed value is refused too. `nes_api=` (NES frontend) must match exactly.
+- **Cleanup on exit:** when an app returns, the firmware stops every WiFi/BLE
+  monitor or media player it started (even paused ones), hands the speaker back
+  to system sounds and frees the app's screen canvas, so one app can't leave the
+  radio or audio busy for the next.
+- **Crash report:** if an app takes the device down (hard fault, watchdog, or a
+  power-key hold out of a hung app), the next boot shows *"<app> crashed last
+  time"* (*"did not exit"* after a power cut) and appends one line to
+  **`/logs/crash.log`** on the SD card: time (if the clock is set), firmware
+  version, app directory, stage (`load` = while loading, `run` = inside the
+  app) and the ESP reset reason. Include that line when reporting a bug.
+
 ## Custom system features (all 🐱)
 
 [[Firmware Updates]] · [[SD Settings Backup]] · [[WiFi Time Sync]] ·

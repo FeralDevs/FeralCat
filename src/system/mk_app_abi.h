@@ -20,6 +20,13 @@
 extern "C" {
 #endif
 
+/* ── ABI version ───────────────────────────────────────────────────────────
+ * Highest app ABI this firmware implements. An app declares the version it was
+ * built against as api= in its manifest.ini (missing = 1); the launcher refuses
+ * apps that need a newer one. Bump only when the ABI gains functions an app may
+ * depend on — existing symbols are never removed or changed. */
+#define MK_APP_API_VERSION 1
+
 /* ── Colors (0xRRGGBB) ─────────────────────────────────────────────────── */
 #define MK_COL_BLACK   0x000000u
 #define MK_COL_WHITE   0xFFFFFFu

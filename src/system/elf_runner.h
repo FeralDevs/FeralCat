@@ -20,6 +20,16 @@ extern "C" {
 int meow_elf_run_file(const char* path, int argc, char* argv[],
                       char* msg, size_t msg_len);
 
+/* Boot-time crash check. If the NVS breadcrumb shows an app run that never
+ * returned, append one line to /logs/crash.log (only when `sd_ok`), copy the app
+ * dir into `app`, set *power_loss when the reset was a power cut rather than a
+ * fault, and clear the breadcrumb. Returns 1 if an unfinished run was found. */
+int meow_elf_crash_check(char* app, size_t app_len, int* power_loss, int sd_ok);
+
+/* Drop the breadcrumb (no NVS write when none is set). Used on clean exits and
+ * before a deliberate power-off so neither is reported as a crash. */
+void meow_elf_breadcrumb_clear(void);
+
 #ifdef __cplusplus
 }
 #endif

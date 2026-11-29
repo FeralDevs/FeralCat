@@ -135,6 +135,7 @@ static void _updateLed(DEVICES* dev, int pct, bool charging)
 static void _shutdown_led_anim(void)
 {
     nes_service_prepare_shutdown();
+    meow_elf_breadcrumb_clear();   /* deliberate power-off inside an app is no crash */
     settings_flush();
     meow_xp_flush();     /* push the latest XP to SD before power-off */
     if (!s_shutdown_dev) return;
@@ -293,6 +294,21 @@ void Launcher::onCreate()
      * any future change to the boot sequence leaving an active effect. */
     s_led_cur = WS2812B_Class::OFF;
     _device->led.off();
+
+    /* An ELF app that never returned last time (hard fault / hang): log it to
+     * /logs/crash.log and tell the user once. NVS-only when there was no crash;
+     * the single SD append happens only after one, with the UI already up. */
+    {
+        char app[16];   /* dir, truncated to fit the toast */
+        int power_loss = 0;
+        if (meow_elf_crash_check(app, sizeof(app), &power_loss,
+                                 _sd_ready && !usb_msc_is_active())) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), power_loss ? "%s did not exit last time"
+                                                  : "%s crashed last time", app);
+            _show_toast(msg, 0xB03030);
+        }
+    }
 
     Serial.printf("[Launcher] Ready — %d apps, heap=%lu\n\n",
                   (int)_mooncake.getAppNum(),
@@ -739,13 +755,20 @@ void Launcher::handleAppSelection()
     if (strncmp(selId, "elf:", 4) == 0) {
         char path[80];
         snprintf(path, sizeof(path), "/apps/%s/app.elf", selId + 4);
-        bool compatible=true;
+        /* Manifest requirements: api= (app ABI, missing = 1) must not exceed
+         * what this firmware implements; nes_api= must match exactly. */
+        bool api_ok=true, compatible=true;
         for (int i=0;i<native_apps_count();++i) {
             const native_app_t* app=native_apps_get(i);
-            if (strcmp(app->dir,selId+4)==0 && app->nes_api &&
-                app->nes_api!=(mk_nes_version()>>16)) compatible=false;
+            if (strcmp(app->dir,selId+4)!=0) continue;
+            const unsigned api = app->api ? app->api : 1u;
+            if (api > MK_APP_API_VERSION) api_ok=false;
+            if (app->nes_api && app->nes_api!=(mk_nes_version()>>16)) compatible=false;
         }
         ui_apps_menu_clear_selected();
+        if (!api_ok) {
+            _show_toast("App needs newer firmware",0xB03030); return;
+        }
         if (!compatible) {
             _show_toast("NES app needs matching firmware",0xB03030); return;
         }
