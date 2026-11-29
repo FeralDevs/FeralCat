@@ -7,7 +7,8 @@
  *
  * Earning (call these from anywhere):
  *   - meow_xp_tick(awake)   time trickle: +1 XP per awake minute, +1 per 5 idle
- *   - meow_xp_app_open(id)  +2 opening an app (rate-limited), +20 first ever
+ *   - meow_xp_app_open(bit) built-in app: +2 (rate-limited), +20 first ever
+ *   - meow_xp_app_open_key(key)  SD app ("elf:<dir>" / "lua:<id>"): same awards
  *   - meow_xp_add(n)        generic — finds use the MEOW_XP_* amounts below
  *
  * Persistence (survives reboots AND reflashes):
@@ -39,7 +40,12 @@ void meow_xp_flush(void);       /* force an SD sync now (clean shutdown).       
 /* ── Earning ───────────────────────────────────────────────────── */
 void meow_xp_add(uint32_t amount);        /* generic (finds, scripts)          */
 void meow_xp_add_handshake(uint32_t n);   /* +15 each, tracks lifetime count   */
-void meow_xp_app_open(int app_id);        /* +2, or +20 the first time ever    */
+/* Built-in app: xp_bit is the app's FIXED bit from APP_BUILTINS (app.h) —
+ * never its menu position. -1 = no first-open tracking. */
+void meow_xp_app_open(int xp_bit);        /* +2, or +20 the first time ever    */
+/* SD app (native ELF / Lua): first open tracked by a hash of `key` in a capped
+ * set (64) persisted to NVS + xp.txt `app=` lines. */
+void meow_xp_app_open_key(const char* key);
 
 /* ── Query ─────────────────────────────────────────────────────── */
 uint32_t    meow_xp_total(void);

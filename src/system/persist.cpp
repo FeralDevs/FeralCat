@@ -165,6 +165,26 @@ bool persist_set_str(const char* key, const char* val)
     return s_prefs.putString(key, val) > 0;
 }
 
+/* ── Blob ─────────────────────────────────────────────────────── */
+
+size_t persist_get_blob(const char* key, void* buf, size_t len)
+{
+    _ensure_open();
+    if (!s_open || !buf || !len) return 0;
+    if (!s_prefs.isKey(key)) return 0;
+    size_t n = s_prefs.getBytesLength(key);
+    if (n == 0 || n > len) return 0;      /* getBytes refuses a short buffer */
+    return s_prefs.getBytes(key, buf, n);
+}
+
+bool persist_set_blob(const char* key, const void* buf, size_t len)
+{
+    _ensure_open();
+    if (!s_open) return false;
+    if (!len) return s_prefs.isKey(key) ? s_prefs.remove(key) : true;
+    return s_prefs.putBytes(key, buf, len) == len;
+}
+
 /* ── Erase ────────────────────────────────────────────────────── */
 
 bool persist_erase_key(const char* key)

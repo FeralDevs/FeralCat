@@ -552,8 +552,12 @@ void Launcher::installApps()
     _luaApps = registerAllApps(_mooncake, _device, luaEnabled);
     Serial.printf("[Launcher] Lua apps: %s\n", luaEnabled ? "enabled" : "disabled");
     auto apps = _mooncake.getAllAppInfo();
-    for (int i = 0; i < (int)apps.size(); ++i)
+    for (int i = 0; i < (int)apps.size(); ++i) {
         if (apps[i].name == "App manager") _luaHostId = i;
+        if (!builtin_app_find(apps[i].name.c_str()))
+            Serial.printf("[Launcher] WARN: '%s' missing from APP_BUILTINS (no icon/XP)\n",
+                          apps[i].name.c_str());
+    }
     if (_luaApps) _luaApps->refreshCatalog();
 }
 
@@ -649,12 +653,12 @@ void Launcher::loadAppsMenu()
     static AppMenuEntry_t entries[APPS_MENU_MAX_APPS];
     memset(entries, 0, sizeof(entries));
 
-    /* Icons are defined in app.h alongside registerAllApps() so they stay
-     * in sync with the registration order automatically. */
+    /* Icons come from APP_BUILTINS (app.h), looked up by app name. */
     for (int i = 0; i < count; i++) {
         strncpy(entries[i].id,   allInfo[i].name.c_str(), sizeof(entries[i].id)   - 1);
         strncpy(entries[i].name, allInfo[i].name.c_str(), sizeof(entries[i].name) - 1);
-        entries[i].icon = (i < APP_BUILTIN_ICONS_COUNT) ? APP_BUILTIN_ICONS[i] : nullptr;
+        const BuiltinApp* b = builtin_app_find(allInfo[i].name.c_str());
+        entries[i].icon = b ? b->icon : nullptr;
     }
 
     /* Native ELF apps installed on the SD card (/apps/<dir> with app.elf +
@@ -755,6 +759,8 @@ void Launcher::handleAppSelection()
     if (strncmp(selId, "elf:", 4) == 0) {
         char path[80];
         snprintf(path, sizeof(path), "/apps/%s/app.elf", selId + 4);
+        char xpKey[40];   /* "elf:<dir>" — copied: clear_selected() wipes selId */
+        snprintf(xpKey, sizeof(xpKey), "%s", selId);
         /* Manifest requirements: api= (app ABI, missing = 1) must not exceed
          * what this firmware implements; nes_api= must match exactly. */
         bool api_ok=true, compatible=true;
@@ -775,6 +781,7 @@ void Launcher::handleAppSelection()
         char msg[64] = {0};
         const int result=meow_elf_run_file(path, 0, nullptr, msg, sizeof(msg));
         Serial.printf("[Launcher] ELF app %s: %s\n", path, msg);
+        if (result >= 0) meow_xp_app_open_key(xpKey);   /* it actually ran */
         power_reset_sleep_timer();   /* the takeover bypassed the idle timer */
         returnToUI();
         if (result!=0) _show_toast(msg,0xB03030);
@@ -785,8 +792,7 @@ void Launcher::handleAppSelection()
         _luaApps->selectPackage(selId + 4);
         _running_app_id = _luaHostId;
         _app_scr = lv_scr_act();   /* LVGL app iff it loads a different screen */
-        // Dynamic menu positions must never consume existing native XP bits.
-        meow_xp_app_open(-1);
+        meow_xp_app_open_key(selId);   /* keyed "lua:<id>", never a built-in bit */
         _mooncake.openApp(_luaHostId);
         _app_running = true;
         ui_apps_menu_clear_selected();
@@ -800,7 +806,9 @@ void Launcher::handleAppSelection()
             /* Enter app — LVGL screens stay in memory, just pause rendering */
             _running_app_id = i;
             _app_scr = lv_scr_act();   /* LVGL app iff it loads a different screen */
-            meow_xp_app_open(i);   /* +20 first-ever open, else +2 (rate-limited) */
+            /* +20 first-ever open, else +2 (rate-limited). Fixed bit by name. */
+            const BuiltinApp* b = builtin_app_find(selId);
+            meow_xp_app_open(b ? b->xp_bit : -1);
             _mooncake.openApp(i);
             _app_running = true;
 

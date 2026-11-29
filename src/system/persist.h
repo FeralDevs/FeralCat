@@ -59,6 +59,7 @@ extern "C" {
 #define PKEY_XP_HS          "xp_hs"      /* u32  lifetime handshakes captured        */
 #define PKEY_XP_PLAY        "xp_play"    /* u32  lifetime awake seconds              */
 #define PKEY_XP_APPS        "xp_apps"    /* u32  bitmask of apps opened at least once*/
+#define PKEY_XP_SEEN        "xp_seen"    /* blob u32[≤64] hashes of SD apps opened   */
 
 /* Features (Settings ▸ Features) — opt-in experimental subsystems, off by default. */
 #define PKEY_LUA_EN         "lua_en"     /* int  0|1      Lua installable-app platform */
@@ -88,6 +89,11 @@ bool     persist_set_u32(const char* key, uint32_t val);
 /* ── String KV ───────────────────────────────────────────────── */
 bool persist_get_str(const char* key, char* buf, size_t len, const char* default_val);
 bool persist_set_str(const char* key, const char* val);
+
+/* ── Blob KV (raw bytes) ─────────────────────────────────────
+ * get returns the stored length; 0 if missing or larger than len.          */
+size_t persist_get_blob(const char* key, void* buf, size_t len);
+bool   persist_set_blob(const char* key, const void* buf, size_t len);
 
 /* ── Erase ───────────────────────────────────────────────────── */
 bool persist_erase_key(const char* key);

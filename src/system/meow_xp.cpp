@@ -23,14 +23,30 @@
  * firmware is open-source, so this only deters casual hand-editing, by design. */
 #define XP_SALT  0x4D656F77u   /* "Meow" */
 
+/* Cap on the "dynamic apps seen" set (see s_seen) — bounds NVS + xp.txt size. */
+#define XP_SEEN_MAX  64
+
+#define FNV_BASIS 2166136261u
+static uint32_t fnv1a(const void* data, size_t len, uint32_t h = FNV_BASIS)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i < len; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+
 /* FNV-1a over the four counters + salt. */
 static uint32_t xp_checksum(uint32_t xp, uint32_t hs, uint32_t play, uint32_t apps)
 {
     uint32_t vals[5] = { xp, hs, play, apps, XP_SALT };
-    uint32_t h = 2166136261u;
-    const uint8_t* p = (const uint8_t*)vals;
-    for (size_t i = 0; i < sizeof(vals); i++) { h ^= p[i]; h *= 16777619u; }
-    return h;
+    return fnv1a(vals, sizeof(vals));
+}
+
+/* Separate sum for the seen-set lines, so the original `sum=` stays exactly
+ * what older firmware computes (they ignore the app=/appsum= lines). */
+static uint32_t seen_checksum(const uint32_t* seen, int n)
+{
+    uint32_t salt = XP_SALT;
+    return fnv1a(&salt, sizeof(salt), fnv1a(seen, (size_t)n * sizeof(uint32_t)));
 }
 
 /* Cumulative XP to REACH level L: 25*(L-1)*L  →  0,50,150,300,500,750,1050… */
@@ -40,7 +56,12 @@ static uint32_t xp_for_level(int L) { return (uint32_t)(25 * (L - 1) * L); }
 static uint32_t s_xp    = 0;    /* total lifetime XP                 */
 static uint32_t s_hs    = 0;    /* lifetime handshakes               */
 static uint32_t s_play  = 0;    /* lifetime awake seconds            */
-static uint32_t s_apps  = 0;    /* bitmask: apps opened at least once */
+static uint32_t s_apps  = 0;    /* bitmask: built-in apps opened at least once,
+                                   bit = fixed BuiltinApp::xp_bit (src/app/app.h) */
+/* SD apps (native "elf:<dir>", Lua "lua:<id>") have no fixed bit: their first
+ * open is tracked as a set of FNV-1a hashes of that key, in insertion order. */
+static uint32_t s_seen[XP_SEEN_MAX];
+static int      s_seen_n = 0;
 static int      s_level = 1;    /* cached current level              */
 
 static int      s_levelup_new = 0;  /* pending level-up to report (0 = none) */
@@ -99,12 +120,26 @@ static void nvs_save(void)
     persist_set_u32(PKEY_XP_APPS,  s_apps);
 }
 
+/* The seen-set only changes on a first open, so it is saved separately (not
+ * on every minute-tick earn) to spare flash wear. */
+static void nvs_save_seen(void)
+{
+    persist_set_blob(PKEY_XP_SEEN, s_seen, (size_t)s_seen_n * sizeof(uint32_t));
+}
+
 static void nvs_load(void)
 {
     s_xp   = persist_get_u32(PKEY_XP_TOTAL, 0);
     s_hs   = persist_get_u32(PKEY_XP_HS,    0);
     s_play = persist_get_u32(PKEY_XP_PLAY,  0);
     s_apps = persist_get_u32(PKEY_XP_APPS,  0);
+    s_seen_n = (int)(persist_get_blob(PKEY_XP_SEEN, s_seen, sizeof(s_seen)) / sizeof(uint32_t));
+}
+
+static bool seen_has(uint32_t h)
+{
+    for (int i = 0; i < s_seen_n; i++) if (s_seen[i] == h) return true;
+    return false;
 }
 
 static void sd_write(void)
@@ -120,21 +155,31 @@ static void sd_write(void)
     f.printf("apps=%lu\n", (unsigned long)s_apps);
     f.printf("sum=%08lx\n",
              (unsigned long)xp_checksum(s_xp, s_hs, s_play, s_apps));
+    /* SD apps opened at least once (hashed keys). Added after v0.11 — older
+     * firmware skips unknown keys, and `sum` above does not cover these. */
+    for (int i = 0; i < s_seen_n; i++) f.printf("app=%08lx\n", (unsigned long)s_seen[i]);
+    f.printf("appsum=%08lx\n", (unsigned long)seen_checksum(s_seen, s_seen_n));
     f.close();
     s_sd_dirty_ms = 0;
 }
 
 /* Parse /system/xp.txt. Commits to RAM only if the checksum validates; a
  * missing or wrong sum means the file was edited (or truncated) — ignore it and
- * keep the NVS copy. Returns true only when values were actually applied. */
-static bool sd_read(void)
+ * keep the NVS copy. Returns true only when values were actually applied.
+ * The seen-set is applied only if the file carries a valid appsum (files from
+ * older firmware have none → NVS set kept). merge_seen unions it with the RAM
+ * set (boot: the set only grows, so a newer NVS entry is never lost); else the
+ * SD set replaces it (manual Restore, like the other fields). */
+static bool sd_read(bool merge_seen)
 {
     if (!sd_ready() || !SD_MMC.exists(XP_PATH)) return false;
     File f = SD_MMC.open(XP_PATH, FILE_READ);
     if (!f) return false;
 
-    uint32_t xp = 0, hs = 0, play = 0, apps = 0, sum = 0;
-    bool have_sum = false;
+    uint32_t xp = 0, hs = 0, play = 0, apps = 0, sum = 0, appsum = 0;
+    bool have_sum = false, have_appsum = false;
+    static uint32_t seen[XP_SEEN_MAX];
+    int seen_n = 0;
     char line[48];
     while (f.available()) {
         int n = f.readBytesUntil('\n', (uint8_t*)line, sizeof(line) - 1);
@@ -150,6 +195,9 @@ static bool sd_read(void)
         else if (!strcmp(line, "play")) play = (uint32_t)strtoul(val, nullptr, 10);
         else if (!strcmp(line, "apps")) apps = (uint32_t)strtoul(val, nullptr, 10);
         else if (!strcmp(line, "sum"))  { sum = (uint32_t)strtoul(val, nullptr, 16); have_sum = true; }
+        else if (!strcmp(line, "app") && seen_n < XP_SEEN_MAX)
+            seen[seen_n++] = (uint32_t)strtoul(val, nullptr, 16);
+        else if (!strcmp(line, "appsum")) { appsum = (uint32_t)strtoul(val, nullptr, 16); have_appsum = true; }
     }
     f.close();
 
@@ -158,6 +206,18 @@ static bool sd_read(void)
         return false;
     }
     s_xp = xp; s_hs = hs; s_play = play; s_apps = apps;
+
+    if (have_appsum && appsum == seen_checksum(seen, seen_n)) {
+        if (!merge_seen) s_seen_n = 0;
+        int before = s_seen_n;
+        for (int i = 0; i < seen_n && s_seen_n < XP_SEEN_MAX; i++)
+            if (!seen_has(seen[i])) s_seen[s_seen_n++] = seen[i];
+        if (!merge_seen || s_seen_n != before) nvs_save_seen();
+        /* NVS held entries the card lacked → refresh the card copy soon. */
+        if (merge_seen && s_seen_n != seen_n && !s_sd_dirty_ms) s_sd_dirty_ms = millis();
+    } else if (have_appsum) {
+        Serial.println("[xp] app list checksum mismatch — ignored");
+    }
     return true;
 }
 
@@ -167,17 +227,17 @@ void meow_xp_backup(void)  { sd_write(); }
 
 void meow_xp_restore(void)
 {
-    if (sd_read()) { s_level = meow_xp_level(); nvs_save(); }
+    if (sd_read(false)) { s_level = meow_xp_level(); nvs_save(); }
 }
 
 void meow_xp_init(void)
 {
     nvs_load();          /* fast internal copy first */
-    sd_read();           /* SD wins if present: overwrites the fields it holds */
+    s_sd_dirty_ms = 0;
+    sd_read(true);       /* SD wins if present: overwrites the fields it holds */
     s_level    = meow_xp_level();
     s_last_ms  = millis();
     s_last_open= 0;
-    s_sd_dirty_ms = 0;
     Serial.printf("[xp] level %d (%lu XP), %lu handshakes\n",
                   s_level, (unsigned long)s_xp, (unsigned long)s_hs);
 }
@@ -212,22 +272,43 @@ void meow_xp_add_handshake(uint32_t n)
     meow_xp_add(MEOW_XP_HANDSHAKE * n);
 }
 
-void meow_xp_app_open(int app_id)
+/* Plain open reward, rate-limited to once per 2 min (no launcher-spam). */
+static void award_open(void)
+{
+    uint32_t now = millis();
+    if (s_last_open && now - s_last_open < 120000) return;
+    s_last_open = now;
+    meow_xp_add(MEOW_XP_APP_OPEN);
+}
+
+void meow_xp_app_open(int xp_bit)
 {
     /* First-ever open of this app → discovery bonus (tracked in a 32-bit mask). */
-    if (app_id >= 0 && app_id < 32) {
-        uint32_t bit = 1u << app_id;
+    if (xp_bit >= 0 && xp_bit < 32) {
+        uint32_t bit = 1u << xp_bit;
         if (!(s_apps & bit)) {
             s_apps |= bit;
             meow_xp_add(MEOW_XP_APP_FIRST);
             return;
         }
     }
-    /* Otherwise a small reward, rate-limited to once per 2 min (no launcher-spam). */
-    uint32_t now = millis();
-    if (s_last_open && now - s_last_open < 120000) return;
-    s_last_open = now;
-    meow_xp_add(MEOW_XP_APP_OPEN);
+    award_open();
+}
+
+void meow_xp_app_open_key(const char* key)
+{
+    /* First-ever open → bonus, keyed by a hash of the stable app key. When the
+     * set is full, newer apps just earn the plain open reward. */
+    if (key && key[0]) {
+        uint32_t h = fnv1a(key, strlen(key));
+        if (!seen_has(h) && s_seen_n < XP_SEEN_MAX) {
+            s_seen[s_seen_n++] = h;
+            nvs_save_seen();
+            meow_xp_add(MEOW_XP_APP_FIRST);
+            return;
+        }
+    }
+    award_open();
 }
 
 void meow_xp_tick(bool awake)

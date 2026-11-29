@@ -1,11 +1,20 @@
 /**
  * @file app.h
- * @brief Native app registry — install apps + icon table (co-located so they stay in sync).
+ * @brief Native app registry — install apps + the built-in app table.
+ *
+ * Built-in apps are identified by their Mooncake name (setAppInfo().name, also
+ * the Apps-menu id), never by position. APP_BUILTINS binds that key to the
+ * menu icon and a FIXED Meow-XP bit (the "opened at least once" mask persisted
+ * in NVS + /system/xp.txt). Install order only decides the menu order.
  *
  * ADDING AN APP:
- *   1. Add installApp() call in registerAllApps() below.
- *   2. Add the matching icon pointer in APP_BUILTIN_ICONS[] immediately below.
- *   Both tables are in the same file — impossible to add one without seeing the other.
+ *   1. Add installApp() call in registerAllApps() below (menu position).
+ *   2. Add an APP_BUILTINS[] row: { name, icon, next free xp_bit }.
+ *
+ * XP-bit rule: NEVER reuse or renumber a bit — it would grant or hide the
+ * first-open bonus on existing saves. A removed app keeps its bit retired
+ * (leave a comment); new apps take the next free one (next: 12, max 31).
+ * SD apps (native ELF / Lua) don't use bits — see meow_xp_app_open_key().
  */
 #pragma once
 
@@ -47,8 +56,8 @@ extern "C" const lv_img_dsc_t ui_img_ic_probe;
 extern "C" const lv_img_dsc_t ui_img_ic_tracker;
 
 /**
- * @brief Register active apps into Mooncake (order determines menu slot index).
- *        Keep in sync with APP_BUILTIN_ICONS below.
+ * @brief Register active apps into Mooncake (order = menu order only; icons and
+ *        XP bits come from APP_BUILTINS by name).
  */
 inline MOONCAKE::APPS::AppLua* registerAllApps(mooncake::Mooncake& mc, DEVICES* dev,
                                                bool luaEnabled)
@@ -76,27 +85,52 @@ inline MOONCAKE::APPS::AppLua* registerAllApps(mooncake::Mooncake& mc, DEVICES* 
 }
 
 /**
- * @brief App icons — one entry per installApp() call above, same order.
- *        Launcher reads this array by slot index to populate the apps menu grid.
- *
- * Rule: icon[N] must correspond to the Nth installApp() call in registerAllApps().
+ * @brief Built-in app table: Mooncake name → menu icon + fixed XP bit.
+ *        Bits 0-11 are the menu indices from before this table existed, so
+ *        existing saves keep their history. See the XP-bit rule at the top.
  */
-static const void* const APP_BUILTIN_ICONS[] = {
-    &ui_img_dino_png,        /* app_01  Dino        */
-    &ui_img_matrix_rain_png, /* app_02  Matrix Rain */
-    &ui_img_vu_meter_png,    /* app_03  VU Meter    */
-    &ui_img_retro_tv_png,    /* app_04  Retro TV    */
-    &ui_img_pc_montior_png,  /* app_05  PC Monitor  */
-    &ui_img_air_mouse_png,   /* app_06  Air Mouse   */
-    &ui_img_ble_spam_png,    /* app_07  BLE Spam    */
-    &ui_img_badusb_png,      /* app_08  Bad USB     */
-    &ui_img_infrared_png,    /* app_09  Infrared    */
-    &ui_img_ic_meowgotchi,   /* app_10  MeowGotchi  */
-    &ui_img_webserial_png,   /* app_18  Script Runner */
-    &ui_img_webserial_png,   /* Lua app manager */
+struct BuiltinApp {
+    const char* key;      /* Mooncake app name (getAppInfo().name) */
+    const void* icon;     /* Apps-menu tile icon                   */
+    int8_t      xp_bit;   /* Meow-XP first-open bit, 0..31, FIXED  */
 };
-static const int APP_BUILTIN_ICONS_COUNT =
-    (int)(sizeof(APP_BUILTIN_ICONS) / sizeof(APP_BUILTIN_ICONS[0]));
+
+static constexpr BuiltinApp APP_BUILTINS[] = {
+    { "Dino",         &ui_img_dino_png,         0 },  /* app_01 */
+    { "Matrix Rain",  &ui_img_matrix_rain_png,  1 },  /* app_02 */
+    { "VU Meter",     &ui_img_vu_meter_png,     2 },  /* app_03 */
+    { "Retro TV",     &ui_img_retro_tv_png,     3 },  /* app_04 */
+    { "PCMonitor",    &ui_img_pc_montior_png,   4 },  /* app_05 */
+    { "Air Mouse",    &ui_img_air_mouse_png,    5 },  /* app_06 */
+    { "BLE Spam",     &ui_img_ble_spam_png,     6 },  /* app_07 */
+    { "Bad USB",      &ui_img_badusb_png,       7 },  /* app_08 */
+    { "Infrared",     &ui_img_infrared_png,     8 },  /* app_09 */
+    { "MeowGotchi",   &ui_img_ic_meowgotchi,    9 },  /* app_10 */
+    { "ScriptRunner", &ui_img_webserial_png,   10 },  /* app_18 */
+    { "App manager",  &ui_img_webserial_png,   11 },  /* Lua manager (opt-in) */
+    /* next free xp_bit: 12 */
+};
+
+/* Compile-time guard: every xp_bit in 0..31 and used once. */
+constexpr bool builtin_xp_bits_ok()
+{
+    uint32_t used = 0;
+    for (const BuiltinApp& a : APP_BUILTINS) {
+        if (a.xp_bit < 0 || a.xp_bit > 31 || (used & (1u << a.xp_bit))) return false;
+        used |= 1u << a.xp_bit;
+    }
+    return true;
+}
+static_assert(builtin_xp_bits_ok(), "APP_BUILTINS: xp_bit out of range or reused");
+
+/* Built-in app by Mooncake name, or nullptr (unknown → no icon, no XP bit). */
+inline const BuiltinApp* builtin_app_find(const char* key)
+{
+    if (!key) return nullptr;
+    for (const BuiltinApp& a : APP_BUILTINS)
+        if (!strcmp(a.key, key)) return &a;
+    return nullptr;
+}
 
 /* Map a manifest icon= name to a built-in icon for native SD apps.
  * Unknown/empty names fall back to a generic icon. */
