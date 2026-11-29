@@ -17,6 +17,7 @@ class Game {
         ~Game();
         void begin(DEVICES* device);
         void loop();
+        LGFX_Sprite* framebuffer() const { return _framebuffer; }   /* for screenshots */
 
     private:
 

@@ -13,7 +13,7 @@ stats react to what it finds.
 - **A** — Start / Pause hunting
 - **short B** — menu (Mode, Handshakes list)
 - **hold B** — exit
-- **hold Up+Down** — [[On-Device Screenshots|screenshot]] to SD
+- **hold A+B** — [[On-Device Screenshots|screenshot]] to SD
 
 ## What it does
 - **Promiscuous sniff + channel hop** across the 2.4 GHz band.

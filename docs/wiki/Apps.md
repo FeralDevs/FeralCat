@@ -2,8 +2,9 @@
 
 Open the apps grid from the home screen (joystick **Left**) — a scrollable
 3-column grid. Universal controls: **A** = primary action, **short B** =
-secondary/toggle, **hold B** = exit. In MeowGotchi and the detectors, **hold the
-joystick Up+Down** for an [[On-Device Screenshots|on-device screenshot]].
+secondary/toggle, **hold B** = exit. **Hold A+B** (~0.7 s) for an
+[[On-Device Screenshots|on-device screenshot]] — works on the system screens and
+in most apps.
 
 **Origin:** 🐱 = custom (built for this fork) · 📦 = from the original firmware.
 

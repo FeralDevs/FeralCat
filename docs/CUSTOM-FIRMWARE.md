@@ -53,10 +53,11 @@ Slots 10–15 shipped empty (or stubs); all are now real apps. Common controls:
 | 16 | **Probe Sniffer** | Passive 802.11 probe‑request capture: source MAC + requested SSID + signal per nearby device; distinct‑device count and per‑second rate. | A = pause · short B = list↔graph · hold B = exit |
 | 17 | **Tracker Detector** | Passive BLE scan classifying **Apple Find My / Tile / Samsung SmartTag**; per‑tracker proximity + dwell time, alerts when one persists (`FOLLOWED!`). MAC rotation makes dwell best‑effort. | A = pause · hold B = exit |
 
-All detectors draw into an off‑screen sprite and blit once (no flicker). In any
-of them (and MeowGotchi) **hold the joystick Up+Down** to save the current sprite
-to `/screenshots/shot_NNNN.bmp` on the SD card — the panel has no read line, so
-this sprite path is the only way to grab those LovyanGFX screens on device.
+All detectors draw into an off‑screen sprite and blit once (no flicker). Anywhere
+— system screens, detectors, MeowGotchi — **hold A+B** (~0.7 s) to save the screen
+to `/screenshots/shot_NNNN.bmp` on the SD card. The panel has no read line, so the
+shot comes from the app's off‑screen sprite, or from an `lv_snapshot` re-render of
+the LVGL screen; apps that draw straight to the panel can't be captured.
 
 ---
 

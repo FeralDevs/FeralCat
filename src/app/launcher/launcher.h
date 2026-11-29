@@ -47,6 +47,7 @@ private:
     bool _app_running    = false;
     bool _nativeScanned  = false;   /* /apps scanned once (lazy, off the boot path) */
     int  _running_app_id = -1;
+    lv_obj_t* _app_scr   = nullptr; /* active LVGL screen when the app opened */
 
     /* SD card (mounted via SD_MMC native API) */
 
@@ -61,4 +62,5 @@ private:
     void processNavEvents();    /* consume queue → drive screen transitions */
     void updateStatusBar();
     void returnToUI();      /* invalidate + reload LVGL screen after app exit */
+    void _screenshotFeedback(int result);   /* toast for an LVGL-screen shot */
 };

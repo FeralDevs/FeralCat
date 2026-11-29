@@ -51,6 +51,13 @@ public:
     /** Long-press detected (≥ threshold)? */
     bool isLongPress() const  { return _long_press_detected; }
 
+    /** Don't report the current hold as a long-press (until released).
+     *  Used by the A+B screenshot chord so it never reads as "hold B = exit". */
+    void cancelLongPress();
+
+    /** millis() of the last debounced state change */
+    uint32_t changedAt() const { return _ignore_until - _delay; }
+
     /** Current debounced state */
     bool state()      const  { return _state; }
 
@@ -66,6 +73,7 @@ private:
     uint32_t _press_start     = 0;
     bool     _long_press_detected = false;
     bool     _long_press_en   = true;
+    bool     _long_press_cancelled = false;   // this hold is not a long-press
 
     static constexpr uint32_t LONG_PRESS_MS = 1000;
 };

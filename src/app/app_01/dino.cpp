@@ -7,6 +7,7 @@
  * @copyright Copyright (c) 2025
  */
 #include "dino.h"
+#include "../../system/screenshot.h"
 
 static Game dino;
 
@@ -21,6 +22,8 @@ namespace MOONCAKE::APPS
     void App01::onOpen()
     {
         dino.begin(_device);
+        /* 128x128 game buffer (shown scaled) — A+B hold saves it at native size. */
+        screenshot_set_source(dino.framebuffer());
     }
 
     void App01::onRunning()
@@ -33,6 +36,7 @@ namespace MOONCAKE::APPS
         /* Clean up heap allocations (framebuffer, dino sprite).
            Cannot call destructor on static object — use placement-style
            destroy + reconstruct so begin() works again next time. */
+        screenshot_set_source(nullptr);
         dino.~Game();
         new (&dino) Game();   // reconstruct in-place so static stays valid
     }

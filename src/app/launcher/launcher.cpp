@@ -68,6 +68,7 @@
 #include "../../system/power_mgmt.h"
 #include "../../system/mk_events.h"
 #include "../../system/emulation/nes_service.h"
+#include "../../system/screenshot.h"     /* A+B hold → screenshot to SD */
 #include <Arduino.h>
 #include <SD_MMC.h>
 #include <lvgl.h>
@@ -339,6 +340,9 @@ void Launcher::onLoop()
          * long-press still hardware-powers-off via the AXP173. */
         if (app_sleep_check()) { s_screen_off = false; power_reset_sleep_timer(); }
 
+        /* A+B held → screenshot of the active LVGL screen (toast = feedback). */
+        _screenshotFeedback(screenshot_poll(_device, nullptr, true));
+
         uint32_t next_ms = lv_timer_handler();
         handleAppSelection();
 
@@ -449,6 +453,15 @@ void Launcher::onLoop()
         power_reset_sleep_timer();
         _device->button.update(); /* read GPIO (apps use LVGL indev instead) */
         _device->button.tick();   /* must tick for long-press B detection */
+
+        /* A+B held → screenshot: the app's registered sprite, else its own LVGL
+         * screen if it loaded one, else "not available". Runs before the long-B
+         * check — the chord cancels B's long-press so it never exits the app. */
+        {
+            const bool lvglApp = lv_scr_act() != _app_scr;
+            const int  shot    = screenshot_poll(_device, nullptr, lvglApp);
+            if (lvglApp) _screenshotFeedback(shot);
+        }
 
         /* Long-press B → exit app, return to persistent UI */
         if (_device->button.B.isLongPress()) {
@@ -587,6 +600,9 @@ void Launcher::buildUI()
 void Launcher::returnToUI()
 {
     Serial.println("[Launcher] Returning to persistent UI...");
+
+    /* The app's canvas is gone — never capture a freed sprite. */
+    screenshot_set_source(nullptr);
 
     /* Restore backlight if an app left the screen off */
     if (s_screen_off) {
@@ -745,6 +761,7 @@ void Launcher::handleAppSelection()
     if (_luaApps && _luaHostId >= 0 && strncmp(selId, "lua:", 4) == 0) {
         _luaApps->selectPackage(selId + 4);
         _running_app_id = _luaHostId;
+        _app_scr = lv_scr_act();   /* LVGL app iff it loads a different screen */
         // Dynamic menu positions must never consume existing native XP bits.
         meow_xp_app_open(-1);
         _mooncake.openApp(_luaHostId);
@@ -759,6 +776,7 @@ void Launcher::handleAppSelection()
         if (allInfo[i].name == selId) {
             /* Enter app — LVGL screens stay in memory, just pause rendering */
             _running_app_id = i;
+            _app_scr = lv_scr_act();   /* LVGL app iff it loads a different screen */
             meow_xp_app_open(i);   /* +20 first-ever open, else +2 (rate-limited) */
             _mooncake.openApp(i);
             _app_running = true;
@@ -771,6 +789,20 @@ void Launcher::handleAppSelection()
 
     /* Not found — clear selection */
     ui_apps_menu_clear_selected();
+}
+
+/* ── Screenshot feedback on LVGL screens ─────────── */
+
+void Launcher::_screenshotFeedback(int result)
+{
+    if (result == SHOT_NONE) return;
+    /* The chord bypasses handlePhysicalNav, so wake + reset idle here. */
+    power_reset_sleep_timer();
+    if (s_screen_off) {
+        _device->Lcd.setBrightness((uint8_t)(sys_get_brightness() * 255 / 100));
+        s_screen_off = false;
+    }
+    _show_toast(screenshot_message(result), result == SHOT_SAVED ? 0x1F8A3B : 0xB03030);
 }
 
 /* ── Physical button navigation (GUI state) ───────── */
@@ -818,8 +850,10 @@ void Launcher::handleAppSelection()
  * ──────────────────────────────────────────────────────────────────────── */
 void Launcher::handlePhysicalNav()
 {
-    const bool a     = _device->button.A.pressed();
-    const bool b     = _device->button.B.pressed();
+    /* A/B go through the screenshot filter: a lone tap arrives ~80 ms late, and
+     * pressing both together (the screenshot chord) delivers neither. */
+    const bool a     = screenshot_ab_pressed(_device, SHOT_EDGE_A);
+    const bool b     = screenshot_ab_pressed(_device, SHOT_EDGE_B);
     const bool up    = _device->button.Up.pressed();
     const bool down  = _device->button.Down.pressed();
     const bool left  = _device->button.Left.pressed();

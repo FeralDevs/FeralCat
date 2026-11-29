@@ -8,6 +8,7 @@
 #include "../app_common/mk_tui.h"
 #include "../../system/berry_engine.h"
 #include "../../system/meow_xp.h"
+#include "../../system/screenshot.h"   /* A+B hold = screenshot of _canvas */
 
 namespace MOONCAKE::APPS
 {
@@ -177,6 +178,7 @@ void App18::onOpen()
         _canvas->setPsram(true);
         _haveCanvas = _canvas->createSprite(MK_LAYOUT::W, MK_LAYOUT::H);
     }
+    screenshot_set_source(_haveCanvas ? _canvas : nullptr);   /* A+B hold = save */
 
     _mode = Mode::List;
     _scan();
@@ -191,12 +193,12 @@ void App18::onRunning()
     if (_mode == Mode::List) {
         if (_device->button.Up.pressed())   { if (_nfiles) { _sel = (_sel + _nfiles - 1) % _nfiles; _dirty = true; } }
         if (_device->button.Down.pressed()) { if (_nfiles) { _sel = (_sel + 1) % _nfiles; _dirty = true; } }
-        if (_device->button.A.pressed()) {
+        if (screenshot_ab_pressed(_device, SHOT_EDGE_A)) {
             if (_nfiles) { _runSelected(); _dirty = true; }
             else         { _scan(); _dirty = true; }   /* rescan */
         }
     } else {   /* Console */
-        if (_device->button.A.pressed()) { _mode = Mode::List; _dirty = true; }
+        if (screenshot_ab_pressed(_device, SHOT_EDGE_A)) { _mode = Mode::List; _dirty = true; }
     }
 
     if (_dirty) { _present(); _dirty = false; }
@@ -206,6 +208,7 @@ void App18::onRunning()
 void App18::onClose()
 {
     berry_set_output(nullptr);
+    screenshot_set_source(nullptr);
     if (_canvas) { _canvas->deleteSprite(); delete _canvas; _canvas = nullptr; }
     _haveCanvas = false;
 }

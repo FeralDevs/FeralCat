@@ -67,7 +67,9 @@ void Button_Class::tick()
 
     bool cur = read();
     if (cur == PRESSED) {
-        if (_press_start == 0) {
+        if (_long_press_cancelled) {
+            _long_press_detected = false;
+        } else if (_press_start == 0) {
             _press_start = millis();
             _long_press_detected = false;
         } else if (!_long_press_detected &&
@@ -77,7 +79,14 @@ void Button_Class::tick()
     } else {
         _press_start = 0;
         _long_press_detected = false;
+        _long_press_cancelled = false;
     }
+}
+
+void Button_Class::cancelLongPress()
+{
+    _long_press_detected = false;
+    if (_state == PRESSED) _long_press_cancelled = true;
 }
 
 /* ═══════════════════════════════════════════════════════════

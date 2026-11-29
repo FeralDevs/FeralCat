@@ -302,8 +302,8 @@ Docker only — see [`docs/CUSTOM-FIRMWARE.md` §3](docs/CUSTOM-FIRMWARE.md).
 | 17 | **Tracker Detector** | Passive BLE scan for **AirTag/Find My, Tile, Samsung SmartTag**; lists each with proximity and how long it's been near you, alerting when one persists (`FOLLOWED!`). |
 
 Controls everywhere: **A** = action, **short B** = toggle/secondary,
-**hold B** = exit. In MeowGotchi and the detectors, **hold Up+Down** saves a
-screenshot to the SD card.
+**hold B** = exit. **Hold A+B** (~0.7 s) anywhere saves a
+[screenshot](docs/wiki/On-Device-Screenshots.md) to the SD card.
 
 ### Tooling added
 - Containerized PlatformIO build + a single merged flash‑at‑`0x0` image.

@@ -33,6 +33,7 @@ void App10::onOpen()
         _canvas->setPsram(true);
         _haveCanvas = _canvas->createSprite(MK_LAYOUT::W, MK_LAYOUT::H);
     }
+    screenshot_set_source(_haveCanvas ? _canvas : nullptr);   /* A+B hold = save */
 
     _hunter.begin(_device->sd.isReady());
     _hunter.pause();                     /* idle until the user presses Start */
@@ -162,11 +163,11 @@ void App10::onRunning()
     /* ── Input first (may change _page) ── */
     if (_page == Page::Face) {
         /* A = quick Start/Pause; short B = menu; hold B = exit (launcher). */
-        if (_device->button.A.pressed()) {
+        if (screenshot_ab_pressed(_device, SHOT_EDGE_A)) {
             if (_hunter.running()) _hunter.pause(); else _hunter.resume();
             _dirty = true;
         }
-        if (_device->button.B.pressed()) { _page = Page::Menu; _dirty = true; }
+        if (screenshot_ab_pressed(_device, SHOT_EDGE_B)) { _page = Page::Menu; _dirty = true; }
         /* Brief eye-blink every ~3 s. */
         if (!_blink && now - _blinkAt > 3000)    { _blink = true;  _blinkAt = now; _dirty = true; }
         else if (_blink && now - _blinkAt > 150) { _blink = false; _dirty = true; }
@@ -176,7 +177,7 @@ void App10::onRunning()
             { _menuSel = (_menuSel + MENU_ROWS - 1) % MENU_ROWS; _dirty = true; }
         if (_device->button.Down.pressed())
             { _menuSel = (_menuSel + 1) % MENU_ROWS; _dirty = true; }
-        if (_device->button.A.pressed()) {
+        if (screenshot_ab_pressed(_device, SHOT_EDGE_A)) {
             if (_menuSel == 0) {
                 if (_hunter.running()) _hunter.pause();
                 else { _hunter.resume(); _page = Page::Face; }
@@ -187,10 +188,10 @@ void App10::onRunning()
             }
             _dirty = true;
         }
-        if (_device->button.B.pressed()) { _page = Page::Face; _dirty = true; }
+        if (screenshot_ab_pressed(_device, SHOT_EDGE_B)) { _page = Page::Face; _dirty = true; }
     }
     else { /* Page::Info */
-        if (_device->button.B.pressed()) { _page = Page::Menu; _dirty = true; }
+        if (screenshot_ab_pressed(_device, SHOT_EDGE_B)) { _page = Page::Menu; _dirty = true; }
     }
 
     /* ── Draw the CURRENT page (so a page switch this frame renders the new
@@ -202,13 +203,13 @@ void App10::onRunning()
         if (_dirty) { _present(); _dirty = false; }
     }
 
-    if (_haveCanvas) screenshot_tui_tick(_device, _canvas);   /* Up+Down = save to SD */
     delay(20);
 }
 
 void App10::onClose()
 {
     _hunter.stop();
+    screenshot_set_source(nullptr);
     if (_canvas) { _canvas->deleteSprite(); delete _canvas; _canvas = nullptr; }
     _haveCanvas = false;
     /* No fillScreen: the launcher repaints the menu on exit (returnToUI). */

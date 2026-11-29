@@ -36,7 +36,8 @@ needed.
 
 - **No screenshot readback.** The ST7789 has **no MISO** (`LCD_MISO = -1`), so the
   panel can't be read back. On-device screenshots capture the app's off-screen
-  **sprite** instead (that's why only the LovyanGFX app screens can be grabbed).
+  **sprite**, or re-render the LVGL screen with `lv_snapshot`; apps that draw
+  straight to the panel can't be grabbed.
 - **Joystick centre isn't wired.** The 5-way is labelled "…/Press", but the centre
   switch is **not routed to the ESP32** on this board — none of the free GPIOs
   (0/44/45/46) change when you press it (confirmed with the Debug ▸ Input Monitor).

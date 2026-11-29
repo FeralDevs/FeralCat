@@ -27,6 +27,7 @@
 #include "power_mgmt.h"              /* PEK short press + light sleep */
 #include "usb_msc.h"                /* usb_msc_is_active */
 #include "system_sound.h"           /* share the codec with MeowPlayer / tracker beep */
+#include "screenshot.h"             /* A+B hold → screenshot of the canvas */
 
 /* Active device + lazily-allocated offscreen canvas for the current app run. */
 static DEVICES*           s_dev    = nullptr;
@@ -567,6 +568,10 @@ void mk_input_poll(void)
     app_sleep_check();          /* power-button → sleep, works inside any app too */
     s_dev->button.update();
     s_dev->button.tick();
+    /* A+B held → save the canvas (= the last presented frame: apps poll before
+     * they redraw). The chord cancels B's long-press, so mk_btn_long(B) can't
+     * read it as "exit". No canvas (alloc failed) → "not available" notice. */
+    screenshot_poll(s_dev, s_have ? s_canvas : nullptr, false);
 }
 
 static Button_Class* btn_of(int id)
@@ -583,7 +588,14 @@ static Button_Class* btn_of(int id)
     }
 }
 
-int mk_btn(int id)      { Button_Class* b = btn_of(id); return b && b->pressed()     ? 1 : 0; }
+int mk_btn(int id)
+{
+    /* A/B taps go through the screenshot-chord filter (see screenshot.h). */
+    if (s_dev && id == MK_BTN_A) return screenshot_ab_pressed(s_dev, SHOT_EDGE_A) ? 1 : 0;
+    if (s_dev && id == MK_BTN_B) return screenshot_ab_pressed(s_dev, SHOT_EDGE_B) ? 1 : 0;
+    Button_Class* b = btn_of(id);
+    return b && b->pressed() ? 1 : 0;
+}
 int mk_btn_long(int id) { Button_Class* b = btn_of(id); return b && b->isLongPress() ? 1 : 0; }
 
 void     mk_delay(uint32_t ms) { delay(ms); }
